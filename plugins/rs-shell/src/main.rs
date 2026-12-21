@@ -288,7 +288,7 @@ fn hotkey_loop() {
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, ptr::null_mut(), 0, 0) > 0 {
             match (m.message == WM_HOTKEY).then_some(m.wParam) {
-                Some(1) => winrust_common::desktop::toggle(),
+                Some(1) => winrust_common::desktop::toggle_shortcut(), // primary-only when the user opted in
                 Some(2) => { let fm = dir().join("rust-explorer.exe"); let _ = quiet(if fm.exists() { fm } else { "explorer.exe".into() }).spawn(); }
                 _ => { TranslateMessage(&m); DispatchMessageW(&m); }
             }
