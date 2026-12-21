@@ -17,6 +17,25 @@ thread_local! {
     pub(super) static SW_CLIP: Cell<Option<(RECT, HWND)>> = const { Cell::new(None) };
 }
 
+/// Per-monitor Alt+Tab: which of `wins` (in switcher order) the grid lists, in that order, and the monitor it goes on.
+/// Off: all of them and no monitor, without asking for any monitor. On: the monitor of `foreground` when it is listed,
+/// else the pointer's (`pointer`, asked only then); only the windows on it, also when that is one or none. No monitor
+/// known (the foreground's or the pointer's): nothing, never another monitor's windows. Kept free of Windows calls
+/// (`monitor_of` and `pointer` bring them) so it is tested on the host.
+pub(super) fn per_monitor<W: Copy + PartialEq, M: Copy + PartialEq>(
+    wins: &[W], foreground: Option<W>, monitor_of: impl Fn(W) -> Option<M>, pointer: impl FnOnce() -> Option<M>, on: bool,
+) -> (Vec<W>, Option<M>) {
+    if !on {
+        return (wins.to_vec(), None);
+    }
+    let target = match foreground.filter(|f| wins.contains(f)) {
+        Some(f) => monitor_of(f),
+        None => pointer(),
+    };
+    let Some(m) = target else { return (Vec::new(), None) };
+    (wins.iter().copied().filter(|&w| monitor_of(w) == Some(m)).collect(), Some(m))
+}
+
 pub(super) unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
     if IsWindowVisible(sw) == 0 {
@@ -24,25 +43,35 @@ pub(super) unsafe fn alt_tab(back: bool) {
         EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
         // ... but the topmost band (always-on-top overlays) comes before every normal window there: tier it back (#549)
         let with_topmost: Vec<(HWND, bool)> = v.iter().map(|&w| (w, GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0)).collect();
-        v = alt_order::switcher_order(&with_topmost, Some(GetForegroundWindow()));
-        // per monitor: only the windows on the active window's monitor (when there is another one to switch to), shown on that monitor
+        let front = GetForegroundWindow(); // one snapshot: the order and the per-monitor pick must agree on the active window
+        v = alt_order::switcher_order(&with_topmost, Some(front));
+        // per monitor: only the windows on the active window's monitor (the pointer's when the active window is not listed,
+        // e.g. the desktop or the bar), shown on that monitor; one window or none too, never another monitor's. A minimized
+        // window counts on the monitor of its restore rectangle (MonitorFromWindow uses it), where it comes back.
         let [ml, mt, mr, mb] = crate::barmon::rect();
         let mut mon = RECT { left: ml, top: mt, right: mr, bottom: mb };
-        if i18n::style::alttab_per_monitor() && !v.is_empty() {
-            let of = |w: HWND| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
-            let m0 = of(v[0]);
+        let known = |m: HMONITOR| Some(m).filter(|m| !m.is_null());
+        let pointer = || {
+            let mut p: POINT = zeroed();
+            if GetCursorPos(&mut p) != 0 { known(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST)) } else { known(crate::barmon::hmon()) }
+        };
+        let of = |w: HWND| known(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST));
+        let (listed, target) = per_monitor(&v, Some(front), of, pointer, i18n::style::alttab_per_monitor());
+        v = listed;
+        if let Some(m) = target {
             let mut mi: MONITORINFO = zeroed();
             mi.cbSize = size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(m0, &mut mi) != 0 {
-                let same: Vec<HWND> = v.iter().copied().filter(|&w| of(w) == m0).collect();
-                if same.len() > 1 {
-                    v = same;
-                    mon = mi.rcMonitor;
-                }
+            if GetMonitorInfoW(m, &mut mi) != 0 {
+                mon = mi.rcMonitor;
+            } else {
+                v.clear(); // no rectangle to show it on: nothing, rather than another monitor's windows on the bar's one
             }
         }
         let n = v.len();
         if n == 0 {
+            if GetAsyncKeyState(VK_MENU as i32) < 0 {
+                keys(&[0xE8]); // the hook ate the Tab: a lone Alt release would open the active app's menu bar
+            }
             return SWITCHING.store(false, Relaxed);
         }
         SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
@@ -219,4 +248,109 @@ pub(super) unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::per_monitor;
+    use std::cell::Cell;
+
+    // windows are numbers, monitors letters: 'P' the primary, 'S' a secondary
+    fn on(wins: &[(u32, char)], foreground: Option<u32>, pointer: Option<char>) -> (Vec<u32>, Option<char>) {
+        let ids: Vec<u32> = wins.iter().map(|w| w.0).collect();
+        per_monitor(&ids, foreground, |w| wins.iter().find(|x| x.0 == w).map(|x| x.1), || pointer, true)
+    }
+
+    // the pointer must not be asked when the foreground window is listed
+    fn on_foreground(wins: &[(u32, char)], foreground: u32) -> (Vec<u32>, Option<char>) {
+        let ids: Vec<u32> = wins.iter().map(|w| w.0).collect();
+        let asked = Cell::new(false);
+        let r = per_monitor(&ids, Some(foreground), |w| wins.iter().find(|x| x.0 == w).map(|x| x.1), || { asked.set(true); Some('P') }, true);
+        assert!(!asked.get(), "the pointer was asked although the foreground window is listed");
+        r
+    }
+
+    #[test]
+    fn off_lists_every_window_in_order_without_asking_for_monitors() {
+        let wins = [3, 1, 4, 2];
+        let r = per_monitor(&wins, Some(3), |_| -> Option<char> { panic!("monitor asked when off") }, || panic!("pointer asked when off"), false);
+        assert_eq!(r, (vec![3, 1, 4, 2], None));
+        let r = per_monitor(&[] as &[u32], None, |_| -> Option<char> { panic!("monitor asked when off") }, || panic!("pointer asked when off"), false);
+        assert_eq!(r, (vec![], None));
+    }
+
+    #[test]
+    fn foreground_on_the_primary_keeps_its_windows_in_order() {
+        let wins = [(1, 'P'), (2, 'S'), (3, 'P'), (4, 'S'), (5, 'P')];
+        assert_eq!(on_foreground(&wins, 1), (vec![1, 3, 5], Some('P')));
+    }
+
+    #[test]
+    fn foreground_alone_on_the_primary_lists_only_itself() {
+        let wins = [(1, 'P'), (2, 'S'), (3, 'S')];
+        assert_eq!(on_foreground(&wins, 1), (vec![1], Some('P')));
+    }
+
+    #[test]
+    fn foreground_alone_on_a_secondary_lists_only_itself() {
+        let wins = [(1, 'S'), (2, 'P'), (3, 'P')];
+        assert_eq!(on_foreground(&wins, 1), (vec![1], Some('S')));
+    }
+
+    #[test]
+    fn foreground_on_a_secondary_keeps_its_windows_in_order() {
+        let wins = [(1, 'S'), (2, 'P'), (3, 'S'), (4, 'P'), (5, 'S')];
+        assert_eq!(on_foreground(&wins, 1), (vec![1, 3, 5], Some('S')));
+    }
+
+    #[test]
+    fn the_pointer_cannot_override_a_listed_foreground() {
+        let wins = [(1, 'S'), (2, 'P'), (3, 'S')];
+        assert_eq!(on(&wins, Some(1), Some('P')), (vec![1, 3], Some('S')));
+        // also when the foreground is not first (no foreground tiering by the caller)
+        assert_eq!(on(&wins, Some(3), Some('P')), (vec![1, 3], Some('S')));
+    }
+
+    #[test]
+    fn unlisted_foreground_takes_the_pointers_monitor_not_the_first_windows() {
+        // the desktop or the bar (99) is active, the pointer is on the primary, the first window is on a secondary
+        let wins = [(1, 'S'), (2, 'P'), (3, 'S'), (4, 'P')];
+        assert_eq!(on(&wins, Some(99), Some('P')), (vec![2, 4], Some('P')));
+        assert_eq!(on(&wins, None, Some('P')), (vec![2, 4], Some('P')));
+    }
+
+    #[test]
+    fn unlisted_foreground_with_nothing_on_the_pointers_monitor_lists_nothing() {
+        let wins = [(1, 'S'), (2, 'S')];
+        assert_eq!(on(&wins, Some(99), Some('P')), (vec![], Some('P')));
+    }
+
+    #[test]
+    fn no_windows_list_nothing() {
+        assert_eq!(on(&[], Some(99), Some('P')), (vec![], Some('P')));
+        assert_eq!(on(&[], None, None), (vec![], None));
+    }
+
+    #[test]
+    fn an_unknown_monitor_fails_closed() {
+        let wins = [(1, 'S'), (2, 'P')];
+        // no pointer monitor (cursor and bar monitor both failed)
+        assert_eq!(on(&wins, Some(99), None), (vec![], None));
+        // the foreground window's monitor is gone (window destroyed): the pointer does not stand in for it
+        let ids = [1, 2, 3];
+        let r = per_monitor(&ids, Some(1), |w| [(2, 'P'), (3, 'S')].iter().find(|x| x.0 == w).map(|x| x.1), || Some('P'), true);
+        assert_eq!(r, (vec![], None));
+        // a window without a monitor is never listed
+        let r = per_monitor(&ids, Some(2), |w| [(1, 'P'), (2, 'P')].iter().find(|x| x.0 == w).map(|x| x.1), || None, true);
+        assert_eq!(r, (vec![1, 2], Some('P')));
+    }
+
+    #[test]
+    fn the_alt_order_tiers_survive_the_filter() {
+        // z-order: a topmost overlay (1) first; the foreground (3) on a secondary, as are 4 and the overlay
+        let z = [(1, true, 'S'), (2, false, 'P'), (3, false, 'S'), (4, false, 'S')];
+        let order = super::super::alt_order::switcher_order(&z.map(|w| (w.0, w.1)), Some(3));
+        let r = per_monitor(&order, Some(3), |w| z.iter().find(|x| x.0 == w).map(|x| x.2), || Some('P'), true);
+        assert_eq!(r, (vec![3, 4, 1], Some('S')));
+    }
 }
