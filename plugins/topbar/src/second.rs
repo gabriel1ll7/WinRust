@@ -75,13 +75,21 @@ pub(crate) unsafe fn follow_hidden() {
     refresh_windows(); // the buttons follow at once: that display's windows move to the primary bar or back to their own
 }
 
+/// A monitor (l, t, r, b) as `mon_id` names it: its left and top packed.
+fn mon_key(m: [i32; 4]) -> isize {
+    let raw = ((m[0] as i64) << 32 | (m[1] as i64 & 0xffff_ffff)) as isize;
+    if raw == 0 { isize::MIN + 1 } else { raw } // as mon_id: 0 is the main bar's mark
+}
+
+/// The monitor of the bar `w`. BARS holds it in system DPI, as BTNS names monitors, and it stays put while the bar slides:
+/// asking where the per-monitor aware window is can name another one in a mixed-DPI setup.
+fn bar_mon_key<H: Copy + PartialEq>(bars: &[(H, [i32; 4])], w: H) -> Option<isize> {
+    bars.iter().find(|b| b.0 == w).map(|b| mon_key(b.1))
+}
+
 /// The monitor of `id` (`mon_id`) has a bar of its own. False for one without a taskbar: its windows go on the main bar.
 pub(crate) fn has_bar(id: isize) -> bool {
-    let key = |m: [i32; 4]| {
-        let raw = ((m[0] as i64) << 32 | (m[1] as i64 & 0xffff_ffff)) as isize;
-        if raw == 0 { isize::MIN + 1 } else { raw } // as mon_id: 0 is the main bar's mark
-    };
-    bars().iter().any(|(_, m)| key(*m) == id)
+    bars().iter().any(|(_, m)| mon_key(*m) == id)
 }
 
 fn off_marker() -> PathBuf {
@@ -194,7 +202,8 @@ unsafe fn in_system<R>(f: impl FnOnce() -> R) -> R {
 
 /// The bar's rectangle on the monitor `m` (as the rest of the bar knows it) in real pixels: the window is per-monitor aware.
 unsafe fn real_bar(m: [i32; 4]) -> [i32; 4] {
-    let mon = MonitorFromPoint(POINT { x: (m[0] + m[2]) / 2, y: (m[1] + m[3]) / 2 }, MONITOR_DEFAULTTONEAREST);
+    // `m` is in system DPI, but `sync` makes the bars on a per-monitor aware thread, where that point can be on another monitor
+    let mon = in_system(|| MonitorFromPoint(POINT { x: (m[0] + m[2]) / 2, y: (m[1] + m[3]) / 2 }, MONITOR_DEFAULTTONEAREST));
     let ctx = SetThreadDpiAwarenessContext(PER_MONITOR_V2 as _);
     // asked as a per-monitor aware thread: a system-aware one is told the system DPI (96 here) for every monitor
     let (mut dx, mut dy) = (96u32, 96u32);
@@ -536,7 +545,11 @@ fn pick(btns: &[Entry], own: Option<isize>, no_start: bool, no_pins: bool) -> Ve
 
 /// The BTNS indices this bar shows, Start first (unless hidden).
 unsafe fn shown(w: HWND) -> Vec<usize> {
-    let own = if crate::opt(crate::Opt::OwnMonitor) != 0 { Some(crate::mon_id(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST))) } else { None };
+    let own = if crate::opt(crate::Opt::OwnMonitor) != 0 {
+        Some(bar_mon_key(&bars(), w).unwrap_or_else(|| in_system(|| crate::mon_id(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST)))))
+    } else {
+        None
+    };
     let entries: Vec<Entry> = BTNS.with_borrow(|b| b.iter().map(|b| Entry { mon: b.mon, pin: b.pin, running: !b.wins.is_empty() }).collect());
     pick(&entries, own, crate::opt(crate::Opt::SecondNoStart) != 0, crate::opt(crate::Opt::SecondNoPins) != 0)
 }
@@ -1012,6 +1025,33 @@ mod tests {
                 assert!(list.iter().all(|&i| i > 0 && i < f.len()), "n {} {no_pins}", f.len());
             }
         }
+    }
+
+    #[test]
+    fn a_monitor_is_named_by_its_top_left() {
+        assert_eq!(mon_key([0, 0, 2560, 1440]), isize::MIN + 1);
+        let (near, far) = (mon_key([-1920, 95, 0, 1175]), mon_key([-3360, 166, 0, 2056]));
+        assert_eq!(far, ((-3360_i64 << 32) | 166) as isize);
+        assert_ne!(far, near);
+        assert_eq!(mon_key([1920, -200, 3840, 880]), ((1920_i64 << 32) | 0xffff_ff38) as isize); // the top does not spill into the left
+    }
+
+    #[test]
+    fn a_bar_is_known_by_its_handle() {
+        let (near, far) = ([-1920, 95, 0, 1175], [-3360, 166, 0, 2056]);
+        let bars = [(1, near), (2, far)];
+        let b = [
+            e(0, None, false),
+            e(0, Some(0), false),
+            e(0, None, true),
+            e(mon_key(far), Some(1), true),
+            e(mon_key(far), None, true),
+            e(mon_key(near), None, true),
+        ];
+        assert_eq!(pick(&b, bar_mon_key(&bars, 2), true, true), [3, 4]);
+        // not one of the bars: `shown` asks Windows for the window's monitor instead
+        assert_eq!(bar_mon_key(&bars, 3), None);
+        assert_eq!(pick(&b, Some(bar_mon_key(&bars, 3).unwrap_or_else(|| mon_key(near))), true, true), [5]);
     }
 
     #[test]
