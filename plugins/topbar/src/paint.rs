@@ -98,55 +98,39 @@ pub(super) unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
     winrust_common::dwrite::draw_text(dc, s, r, c, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-pub(super) unsafe fn icon_of(h: HWND) -> HICON {
-    for which in [1usize, 2, 0] {
-        // ICON_BIG, ICON_SMALL2, ICON_SMALL
-        let mut r = 0usize;
-        SendMessageTimeoutW(h, WM_GETICON, which, 0, SMTO_ABORTIFHUNG, 40, &mut r);
-        if r != 0 {
-            return r as HICON;
+/// Our own copy of the icon window `h` reports, else its program file's stock icon; null if it has neither. `last` (what
+/// this window showed so far) is returned as it is while the window names the handle it was copied from.
+pub(super) unsafe fn window_icon(h: HWND, last: &AppIcon) -> AppIcon {
+    for source in 0..5 {
+        let mut raw = 0usize;
+        match source {
+            // ICON_BIG, ICON_SMALL2, ICON_SMALL
+            0..=2 => _ = SendMessageTimeoutW(h, WM_GETICON, [1usize, 2, 0][source], 0, SMTO_ABORTIFHUNG, 40, &mut raw),
+            3 => raw = GetClassLongPtrW(h, GCLP_HICON),
+            _ => raw = GetClassLongPtrW(h, GCLP_HICONSM),
+        }
+        if last.copied_from(raw) {
+            return last.clone();
+        }
+        let ic = AppIcon::copy_of(raw as HICON); // none for a handle the app has destroyed already: the next source
+        if !ic.is_null() {
+            return ic;
         }
     }
-    let c = GetClassLongPtrW(h, GCLP_HICON);
-    let c = if c != 0 { c } else { GetClassLongPtrW(h, GCLP_HICONSM) };
-    if c != 0 {
-        return c as HICON;
-    }
-    exe_icon_of(h)
+    file_icon(h)
 }
 
-unsafe fn exe_icon_of(h: HWND) -> HICON {
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
-    thread_local! {
-        static EXE_ICONS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+unsafe fn file_icon(h: HWND) -> AppIcon {
+    let exe = exe_of(h);
+    if exe.is_empty() {
+        return AppIcon::default();
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(h, &mut pid);
-    if pid == 0 {
-        return null_mut();
-    }
-    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    if proc.is_null() {
-        return null_mut();
-    }
-    let mut buf = [0u16; 260];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
-    CloseHandle(proc);
-    if ok == 0 || len == 0 {
-        return null_mut();
-    }
-    let key = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-    EXE_ICONS.with_borrow_mut(|cache| {
-        if let Some(&ic) = cache.get(&key) {
-            return ic as HICON;
-        }
-        let mut sfi: SHFILEINFOW = std::mem::zeroed();
-        SHGetFileInfoW(buf.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
-        cache.insert(key, sfi.hIcon as usize);
+    cached_exe_icon(&format!("file:{exe}"), 0, || {
+        let mut sfi: SHFILEINFOW = zeroed();
+        SHGetFileInfoW(wide(&exe).as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
         sfi.hIcon
     })
+    .with_kind(Kind::File)
 }
 
 /// Anchor the attention marker to the icon so it follows hover, press and DPI scaling.
@@ -154,8 +138,9 @@ pub(super) unsafe fn task_icon(dc: HDC, icon: HICON, x: i32, y: i32, size: i32, 
     if size <= 0 {
         return;
     }
-    if !icon.is_null() {
-        icon_contrast::draw(dc, x, y, icon, size); // faint glyphs get a backing (#533)
+    // faint glyphs get a backing (#533); an icon that cannot be drawn is not left blank (#91)
+    if !icon.is_null() && !icon_contrast::draw(dc, x, y, icon, size) {
+        DrawIconEx(dc, x, y, AppIcon::generic().raw(), size, size, 0, null_mut(), DI_NORMAL);
     }
     let badge = overlay_for(wins);
     if !badge.is_null() {
@@ -266,11 +251,7 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 start_logo(dc, r, th, tp);
                 continue;
             }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
-            };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            let ic = b.icon.raw();
             // no pop-in: an icon is always drawn at the size it was loaded at (the 260 ms zoom read as "the icons
             // changed size when the app opened")
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.10 * tp)) as i32;
@@ -622,11 +603,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 start_logo(dc, r, th, tp);
                 continue;
             }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
-            };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            let ic = b.icon.raw();
             if labeled {
                 let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32 * (1.0 - 0.10 * tp)) as i32;
                 let ix = x + sc(8);

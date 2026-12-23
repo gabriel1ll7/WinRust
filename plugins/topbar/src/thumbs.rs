@@ -168,11 +168,9 @@ unsafe fn load_card_icon(host: HWND, w: HWND) -> CardIcon {
         ask_exe_icon(host, key);
     }
     // the bar's icon of this window is at hand; asking the window itself can wait 40 ms twice for a busy one
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(w, &mut pid);
-    let bar = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid).map_or(null_mut(), |e| e.3));
-    let icon = if bar.is_null() { icon_of(w) } else { bar };
-    CardIcon { exe, own: if icon.is_null() { null_mut() } else { CopyIcon(icon) } }
+    let bar = known_icon(w);
+    let icon = if bar.is_null() { window_icon(w, &bar) } else { bar };
+    CardIcon { exe, own: if icon.is_null() { null_mut() } else { CopyIcon(icon.raw()) } }
 }
 
 /// The icon to draw for card `k` of `host` now, null if there is none. Not the caller's to destroy.

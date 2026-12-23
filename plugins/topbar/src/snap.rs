@@ -24,6 +24,7 @@ pub(super) unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Access
         snapview::start(w);
         return;
     }
+    request_refresh(); // its button may belong on another bar now, whichever way this ends
     snapview::stop(); // the preview goes before the snap
     if IsWindowVisible(w) == 0 || IsZoomed(w) != 0 {
         return;
@@ -143,6 +144,7 @@ pub(super) unsafe fn tile_windows() {
         ShowWindow(w, SW_RESTORE); // a maximized window ignores tiling
     }
     TileWindows(null_mut(), MDITILE_VERTICAL, &wa, wins.len() as u32, wins.as_ptr());
+    request_refresh();
 }
 
 /// The end of what was typed (the pill is narrow), with a caret.
@@ -233,6 +235,7 @@ pub(super) unsafe fn win_arrow(key: usize, shift: bool) {
     arrow(key, shift);
     windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(ctx);
     snap_group::refresh();
+    request_refresh(); // no window event tells of a move to the next monitor
 }
 
 unsafe fn arrow(key: usize, shift: bool) {

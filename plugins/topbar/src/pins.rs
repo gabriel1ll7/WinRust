@@ -96,7 +96,7 @@ pub(super) unsafe fn load_pins() {
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
     let replacement = i18n::replacement_file_manager();
     file_manager::INSTALLED.set(replacement.clone());
-    PINS.with_borrow_mut(|pins| pins.drain(..).for_each(|p| { DestroyIcon(p.icon); }));
+    let old = PINS.take();
     let dir = PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
     let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
     files.sort();
@@ -125,7 +125,14 @@ pub(super) unsafe fn load_pins() {
     let order: Vec<String> = std::fs::read_to_string(pin_order_file()).unwrap_or_default().lines().map(|l| l.to_lowercase()).collect();
     files.sort_by_key(|f| order.iter().position(|n| *n == f.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).unwrap_or(usize::MAX));
     let suppressed = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().any(|s| s == file_manager::UNPINNED);
-    PINS.set(load_pin_files(files, replacement.as_deref(), suppressed));
+    let mut pins = load_pin_files(files, replacement.as_deref(), suppressed);
+    for p in pins.iter_mut().filter(|p| p.icon.is_null()) {
+        // the shell failed this time: the icon the same pin had stays
+        if let Some(o) = old.iter().find(|o| o.lnk == p.lnk && o.target == p.target && o.file_manager == p.file_manager) {
+            p.icon = o.icon.clone();
+        }
+    }
+    PINS.set(pins);
     // topbar-taskband\pins.log: one line per pin, problems marked, so a blank icon or a dead pin shows up without looking at the bar
     let log: String = PINS.with_borrow(|p| p.iter().map(|x| format!("{}{} | {} {}\n", if x.icon.is_null() { "NO-ICON " } else { "" }, if !x.target.is_empty() && !std::path::Path::new(&x.target).exists() { "MISSING-TARGET" } else { "ok" }, x.target, x.args)).collect());
     let _ = std::fs::write(appdata_file(r"topbar-taskband\pins.log"), log);
@@ -149,13 +156,13 @@ pub(super) unsafe fn load_pin_files(files: Vec<PathBuf>, replacement: Option<&st
         if let Some(rx) = replacement.filter(|rx| file_manager::is_alias(Some(&lnk), &target, &args, &aumid, rx)) {
             if !manager_seen {
                 let target = rx.to_string_lossy().into_owned();
-                let icon = lnk_icon(&wide(&target), &target);
+                let icon = AppIcon::own(lnk_icon(&wide(&target), &target), Kind::App);
                 pins.push(Pin { lnk, target: target.to_lowercase(), args, aumid, icon, file_manager: true });
                 manager_seen = true;
             }
         } else {
             let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
-            let icon = lnk_icon(&lnk, &target);
+            let icon = AppIcon::own(lnk_icon(&lnk, &target), Kind::App);
             pins.push(Pin { lnk, target, args, aumid, icon, file_manager: false });
         }
     }
@@ -210,8 +217,7 @@ pub(super) unsafe fn unpin(i: usize) {
     let Some(p) = PINS.with_borrow_mut(|p| (i < p.len()).then(|| p.remove(i))) else { return };
     if p.file_manager {
         // Leave the original shortcuts usable in Windows and if replacement is disabled.
-        if set_manager_unpinned(true) { DestroyIcon(p.icon); }
-        else { PINS.with_borrow_mut(|pins| pins.insert(i, p)); }
+        if !set_manager_unpinned(true) { PINS.with_borrow_mut(|pins| pins.insert(i, p)); }
         return;
     }
     let n = p.lnk.iter().position(|&c| c == 0).unwrap_or(p.lnk.len());
@@ -228,7 +234,6 @@ pub(super) unsafe fn unpin(i: usize) {
     if lnk.parent().is_some_and(real_dir) {
         let _ = std::fs::remove_file(lnk);
     }
-    DestroyIcon(p.icon);
 }
 
 /// Arguments of a shortcut ("" if none).
@@ -305,7 +310,7 @@ pub(super) unsafe fn pin_exe(path: &str, args: &str) {
         if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
             let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
         }
-        let icon = lnk_icon(&lnk, exe);
+        let icon = AppIcon::own(lnk_icon(&lnk, exe), Kind::App);
         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon, file_manager: manager.is_some() }));
     }
 }

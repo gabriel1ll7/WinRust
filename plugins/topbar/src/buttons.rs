@@ -6,9 +6,18 @@ use super::*;
 pub(super) static SHELL_EXPLORER: AtomicBool = AtomicBool::new(true); // Explorer is the shell, even without a taskbar of its own
 thread_local! {
     pub(super) static TICK: Cell<u32> = const { Cell::new(0) };
-    // hwnd -> (pid, when read, AppUserModelID, icon): the AUMID is a COM call and a host app's icon up to two 40 ms
+    // by hwnd, one entry for each icon size asked for: the AUMID is a COM call and a host app's icon up to three 40 ms
     // WM_GETICON round trips, too much for every refresh; re-read after META_TTL (apps set both shortly after start)
-    pub(super) static META: RefCell<HashMap<usize, (u32, u64, String, HICON)>> = RefCell::new(HashMap::new());
+    pub(super) static META: RefCell<HashMap<usize, Vec<Meta>>> = RefCell::new(HashMap::new());
+}
+
+/// What a window said about itself.
+pub(super) struct Meta {
+    pub(super) pid: u32,
+    pub(super) px: i32,
+    pub(super) at: u64, // when read
+    pub(super) aumid: String,
+    pub(super) icon: AppIcon,
 }
 
 pub(crate) fn refresh_buttons() {
@@ -22,8 +31,13 @@ pub(crate) fn refresh_buttons() {
         DestroyIcon(icon);
         false
     }));
+    META.with_borrow_mut(|m| m.retain(|&w, _| unsafe { IsWindow(w as HWND) != 0 })); // closed windows never leave on their own
+    unsafe { load_pin_icons(false); }
     BTNS.set(build_buttons(wins));
-    unsafe { snap_group::refresh(); }
+    unsafe {
+        snap_group::refresh();
+        icon_handle::sweep();
+    }
 }
 
 thread_local! {
@@ -60,8 +74,8 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     } else {
         wins
     };
-    let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0, title: String::new() }];
-    PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut(), mon: 0, title: String::new() })));
+    let mut btns = vec![Btn { pin: None, wins: vec![], icon: AppIcon::default(), mon: 0, title: String::new() }];
+    PINS.with_borrow(|pins| btns.extend(pins.iter().enumerate().map(|(i, p)| Btn { pin: Some(i), wins: vec![], icon: p.icon.clone(), mon: 0, title: String::new() })));
     let active = file_manager::replacement().is_some();
     let manager = PINS.with_borrow(|p| p.iter().position(|p| p.file_manager));
     let mut loose: Vec<HWND> = Vec::new();
@@ -83,9 +97,9 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
         let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
         // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin without one
         // stands for a single web app, never for all of them (#508)
+        let id = unsafe { win_meta(w).0 }; // may run our own messages: PINS is not borrowed
         let pin = PINS.with_borrow(|p| {
             let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].file_manager && !p[i].target.is_empty() && p[i].target == exe).collect();
-            let id = unsafe { win_meta(w).0 };
             if mine.is_empty() {
                 return (0..p.len()).find(|&i| !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
             }
@@ -101,8 +115,8 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
             }
             Some(i) => {
                 let meta_icon = unsafe { win_meta(w).1 };
-                let pin_icon = PINS.with_borrow(|p| p.get(i).map_or(null_mut(), |x| x.icon));
-                let icon = if meta_icon.is_null() { pin_icon } else { meta_icon };
+                let pin_icon = PINS.with_borrow(|p| p.get(i).map_or_else(AppIcon::default, |x| x.icon.clone()));
+                let icon = if meta_icon.kind() <= Kind::Generic && !pin_icon.is_null() { pin_icon } else { meta_icon };
                 btns.push(Btn { pin: None, wins: vec![w], icon, mon: 0, title: unsafe { win_title(w) } });
                 PINS.with_borrow(|p| {
                     if let Some(p) = p.get(i) {
@@ -171,7 +185,10 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
             m if m == main || second::has_bar(m) => m,
             _ => main,
         };
-        (btns, primary) = by_monitor(btns, main, of);
+        (btns, primary) = by_monitor(btns, main, of, |w| unsafe { win_meta(w).1 });
+    }
+    for b in btns.iter_mut().skip(1) {
+        fill_icon(b, |w| unsafe { win_meta(w).1 });
     }
     PRIMARY_N.set(primary);
     btns
@@ -192,17 +209,24 @@ pub(crate) unsafe fn mon_id(mon: HMONITOR) -> isize {
 
 /// One entry per button and monitor, so every index-based click, menu and preview sees only that bar's windows (#350).
 /// The primary bar's entries come first (their number is returned); Start and pins stay on it even without windows.
-pub(super) fn by_monitor(btns: Vec<Btn>, main: isize, of: impl Fn(HWND) -> isize) -> (Vec<Btn>, usize) {
-    let mut others: Vec<isize> = btns.iter().flat_map(|b| &b.wins).map(|&w| of(w)).filter(|&m| m != main).collect();
+/// `of` is asked once a window: one that moves meanwhile would end up on both bars, or on neither.
+pub(super) fn by_monitor(btns: Vec<Btn>, main: isize, of: impl Fn(HWND) -> isize, icon: impl Fn(HWND) -> AppIcon) -> (Vec<Btn>, usize) {
+    let at: Vec<Vec<isize>> = btns.iter().map(|b| b.wins.iter().map(|&w| of(w)).collect()).collect();
+    let mut others: Vec<isize> = at.iter().flatten().copied().filter(|&m| m != main).collect();
     others.sort();
     others.dedup();
     let (mut out, mut primary) = (Vec::new(), 0);
     for m in std::iter::once(main).chain(others) {
         for (i, b) in btns.iter().enumerate() {
-            let wins: Vec<HWND> = b.wins.iter().copied().filter(|&w| of(w) == m).collect();
+            let wins: Vec<HWND> = b.wins.iter().zip(&at[i]).filter(|&(_, &x)| x == m).map(|(&w, _)| w).collect();
             // secondary bars draw Start and idle pins from the primary entries
             if !wins.is_empty() || (m == main && (i == 0 || b.pin.is_some())) {
-                out.push(Btn { pin: b.pin, wins, icon: b.icon, mon: if m == main { 0 } else { m }, title: b.title.clone() });
+                // an app's icon is its first window's: here, the first one on this monitor
+                let icon = match wins.first() {
+                    Some(&w) if b.pin.is_none() && b.wins.first() != Some(&w) => icon(w),
+                    _ => b.icon.clone(),
+                };
+                out.push(Btn { pin: b.pin, wins, icon, mon: if m == main { 0 } else { m }, title: b.title.clone() });
             }
         }
         if m == main {
@@ -217,11 +241,34 @@ pub(super) fn primary_n() -> usize {
     PRIMARY_N.get().min(BTNS.with_borrow(|b| b.len()))
 }
 
-pub(super) unsafe fn win_meta(w: HWND) -> (String, HICON) {
+/// A button without an icon (a pin the shell had none for) gets its first window's, or the generic picture (#91).
+pub(super) fn fill_icon(b: &mut Btn, icon: impl Fn(HWND) -> AppIcon) {
+    if b.icon.is_null() {
+        b.icon = b.wins.first().map_or_else(AppIcon::default, |&w| icon(w));
+    }
+    if b.icon.is_null() {
+        b.icon = AppIcon::generic();
+    }
+}
+
+/// The best icon a window (its entries in META) showed as the same app, of this size if there are several.
+pub(super) fn last_icon(list: &[Meta], pid: u32, px: i32, aumid: &str) -> AppIcon {
+    list.iter().filter(|e| e.pid == pid && e.aumid == aumid).max_by_key(|e| (e.icon.kind(), e.px == px)).map_or_else(AppIcon::default, |e| e.icon.clone())
+}
+
+/// The icon last read for `w`, null if none. Asks the window nothing.
+pub(super) unsafe fn known_icon(w: HWND) -> AppIcon {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
-    let now = now_ms();
-    if let Some(v) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid && now.saturating_sub(e.1) < META_TTL).map(|e| (e.2.clone(), e.3))) {
+    META.with_borrow(|m| m.get(&(w as usize)).and_then(|l| l.iter().filter(|e| e.pid == pid).max_by_key(|e| e.at)).map_or_else(AppIcon::default, |e| e.icon.clone()))
+}
+
+/// The window's AppUserModelID and its icon at this scale's size.
+pub(super) unsafe fn win_meta(w: HWND) -> (String, AppIcon) {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    let (now, px, key) = (now_ms(), icon_px(), w as usize);
+    if let Some(v) = META.with_borrow(|m| m.get(&key)?.iter().find(|e| e.pid == pid && e.px == px && now.saturating_sub(e.at) < META_TTL).map(|e| (e.aumid.clone(), e.icon.clone()))) {
         return v;
     }
     let aumid = match win_aumid(w) {
@@ -229,15 +276,18 @@ pub(super) unsafe fn win_meta(w: HWND) -> (String, HICON) {
         id if is_app_frame(&exe_of(w)) => store_frame_aumid(w, "").map_or(id, |s| s.to_lowercase()),
         id => id,
     };
-    let v = (aumid.clone(), win_icon(w, &aumid));
+    let last = META.with_borrow(|m| m.get(&key).map_or_else(AppIcon::default, |l| last_icon(l, pid, px, &aumid)));
+    let (new, missed) = win_icon(w, &aumid, &last);
+    let icon = if icon_handle::keep_last(last.kind(), new.kind(), missed) { last } else { new };
     META.with_borrow_mut(|m| {
-        if m.len() > 512 {
-            m.clear(); // closed windows never leave on their own
-            mac::forget_icons();
+        let list = m.entry(key).or_default();
+        list.retain(|e| e.pid == pid && e.aumid == aumid && e.px != px);
+        if list.len() >= 4 {
+            list.remove(0); // sizes no monitor uses any more
         }
-        m.insert(w as usize, (pid, now, v.0.clone(), v.1));
+        list.push(Meta { pid, px, at: now, aumid: aumid.clone(), icon: icon.clone() });
     });
-    v
+    (aumid, icon)
 }
 
 /// A minimized window that Windows left as a caption stub on the desktop (it sits at the bottom left with its restore /
@@ -321,6 +371,7 @@ pub(super) fn refresh_status() {
         });
         if gone {
             fly_refresh(); // the open overflow flyout kept drawing the dead icon until the pointer moved over it (#737)
+            icon_contrast::clear_cache(); // their handles are given out again
         }
         sync_host(); // kept in front of explorer's Shell_TrayWnd, over the bar
     }

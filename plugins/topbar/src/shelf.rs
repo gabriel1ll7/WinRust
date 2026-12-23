@@ -104,14 +104,7 @@ unsafe fn running() -> Vec<(HICON, bool)> {
         b.iter()
             .filter(|b| !b.wins.is_empty() && b.mon == 0)
             .take(MAX_APPS)
-            .map(|b| {
-                let ic = match b.pin {
-                    Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                    None => b.icon,
-                };
-                let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
-                (ic, b.wins.contains(&fg))
-            })
+            .map(|b| (b.icon.raw(), b.wins.contains(&fg)))
             .collect()
     })
 }
