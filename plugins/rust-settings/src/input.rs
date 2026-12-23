@@ -87,8 +87,8 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             bar_here_changed();
         }
         Op::Hdr => {
-            if let Some(on) = display::hdr() {
-                display::set_hdr(!on);
+            if let Err(err) = display::toggle_hdr() {
+                note(format!("HDR: {err}"));
             }
         }
         Op::Bt => {

@@ -252,7 +252,7 @@ pub fn make_primary() -> bool {
 }
 
 // ---- scale and HDR of the selected display (DisplayConfig) ----
-// HDR ("advanced color") is documented (Windows 10 1709+). The scale is not: types -3 / -4 of DisplayConfig(Get|Set)DeviceInfo are
+// HDR is documented. The scale is not: types -3 / -4 of DisplayConfig(Get|Set)DeviceInfo are
 // what Windows' own Settings app uses (stable since Windows 10 1607); the values are steps relative to the recommended scale.
 use windows_sys::Win32::Devices::Display::*;
 
@@ -429,12 +429,17 @@ pub fn set_scale_index(i: usize) -> bool {
     true
 }
 
+// The Windows 11 HDR-specific packets are not in windows-sys 0.61 yet.
+const GET_ADVANCED_COLOR_INFO_2: i32 = 15;
+const SET_HDR_STATE: i32 = 16;
+
 #[repr(C)]
-struct ColorGet {
+struct ColorGet2 {
     h: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    value: u32, // bit 0 supported, bit 1 enabled, bit 2 wide colour enforced, bit 3 force disabled
+    value: u32,
     encoding: i32,
     bits: u32,
+    active_mode: i32,
 }
 
 #[repr(C)]
@@ -443,24 +448,52 @@ struct ColorSet {
     enable: u32,
 }
 
-/// HDR of the selected display: None = it cannot do HDR (or advanced color is forced off), else on or off.
-pub fn hdr() -> Option<bool> {
-    let p = selected_path()?;
-    let mut g = ColorGet { h: header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size_of::<ColorGet>(), &p, true), value: 0, encoding: 0, bits: 0 };
-    if unsafe { DisplayConfigGetDeviceInfo(&mut g.h) } != 0 {
-        return None;
-    }
-    hdr_state(g.value)
+fn hdr_state(value: u32) -> Option<bool> {
+    const LIMITED_BY_POLICY: u32 = 1 << 3;
+    const HDR_SUPPORTED: u32 = 1 << 4;
+    const HDR_USER_ENABLED: u32 = 1 << 5;
+    // The switch controls the user's HDR preference. Advanced color can be active for WCG alone.
+    (value & (HDR_SUPPORTED | LIMITED_BY_POLICY) == HDR_SUPPORTED).then_some(value & HDR_USER_ENABLED != 0)
 }
 
-fn hdr_state(value: u32) -> Option<bool> {
+fn legacy_hdr_state(value: u32) -> Option<bool> {
     (value & 1 != 0 && value & 8 == 0).then_some(value & 2 != 0)
 }
 
-pub fn set_hdr(on: bool) -> bool {
-    let Some(p) = selected_path() else { return false };
-    let s = ColorSet { h: header(DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, size_of::<ColorSet>(), &p, true), enable: on as u32 };
-    unsafe { DisplayConfigSetDeviceInfo(&s.h) == 0 }
+/// Read the switch and its matching setter for the same display and API version.
+fn hdr_control(p: &DISPLAYCONFIG_PATH_INFO) -> std::io::Result<Option<(bool, i32)>> {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    let mut g = ColorGet2 { h: header(GET_ADVANCED_COLOR_INFO_2, size_of::<ColorGet2>(), p, true), value: 0, encoding: 0, bits: 0, active_mode: 0 };
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut g.h) };
+    if status == 0 {
+        return Ok(hdr_state(g.value).map(|on| (on, SET_HDR_STATE)));
+    }
+    if !matches!(status as u32, ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) {
+        return Err(std::io::Error::from_raw_os_error(status));
+    }
+    // Older Windows versions have only the combined advanced-color control.
+    let mut old = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+    old.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size_of_val(&old), p, true);
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut old.header) };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status));
+    }
+    Ok(legacy_hdr_state(unsafe { old.Anonymous.value }).map(|on| (on, DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE)))
+}
+
+pub fn hdr() -> Option<bool> {
+    hdr_control(&selected_path()?).ok().flatten().map(|(on, _)| on)
+}
+
+pub fn toggle_hdr() -> std::io::Result<()> {
+    let Some(p) = selected_path() else { return Ok(()) };
+    let Some((on, setter)) = hdr_control(&p)? else { return Ok(()) };
+    let s = ColorSet { h: header(setter, size_of::<ColorSet>(), &p, true), enable: (!on) as u32 };
+    let status = unsafe { DisplayConfigSetDeviceInfo(&s.h) };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -485,11 +518,20 @@ mod tests {
     }
 
     #[test]
-    fn hdr_needs_support_and_no_force_disable() {
-        assert_eq!(hdr_state(0), None);
-        assert_eq!(hdr_state(1), Some(false));
-        assert_eq!(hdr_state(3), Some(true));
-        assert_eq!(hdr_state(1 | 8), None);
+    fn wide_color_is_not_hdr() {
+        assert_eq!(hdr_state(0xd7), Some(false)); // HDR-capable, WCG active
+        assert_eq!(hdr_state(0xf7), Some(true));
+        assert_eq!(hdr_state(0x51), Some(false));
+        assert_eq!(hdr_state(0xc3), None); // WCG only
+        assert_eq!(hdr_state(0x19), None); // blocked by policy
+    }
+
+    #[test]
+    fn legacy_hdr_needs_support_and_no_force_disable() {
+        assert_eq!(legacy_hdr_state(0), None);
+        assert_eq!(legacy_hdr_state(1), Some(false));
+        assert_eq!(legacy_hdr_state(3), Some(true));
+        assert_eq!(legacy_hdr_state(1 | 8), None);
     }
 
     #[test]
