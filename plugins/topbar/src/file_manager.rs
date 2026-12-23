@@ -122,7 +122,6 @@ mod tests {
             let disabled = load_pin_files(files.clone(), None, false);
             assert_eq!(disabled.len(), 3);
             assert!(disabled.iter().all(|p| !p.file_manager));
-            for p in enabled.into_iter().chain(unpinned).chain(disabled) { DestroyIcon(p.icon); }
             windows::Win32::System::Com::CoUninitialize();
             for f in files { std::fs::remove_file(f).unwrap(); }
         }

@@ -179,7 +179,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             DISPLAY_AT.set(now_ms());
             barmon::apply(); // the chosen monitor may have come, gone or moved
             if !apply_main_scale(main_bar_scale()) {
-                second::clear_icons();
+                forget_spare_icons();
             }
             place(hwnd);
         }

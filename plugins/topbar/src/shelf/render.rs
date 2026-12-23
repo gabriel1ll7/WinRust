@@ -5,7 +5,7 @@ pub(super) fn foot_cover(dx: f32, dy: f32, foot: f32) -> f32 {
 }
 
 /// Draws the notch into a bitmap of its own, kept in the state for update() to show.
-pub(super) unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], accent: u32, ink: u32) {
+pub(super) unsafe fn render(hwnd: HWND, apps: &[(AppIcon, bool)], words: &[(String, u32)], accent: u32, ink: u32) {
     let key = SCALE.get().to_bits();
     let font = ST.with_borrow_mut(|s| {
         if s.font.0.is_null() || s.font.1 != key {
@@ -57,7 +57,7 @@ pub(super) unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String
         let mut x = sc(PAD);
         for (ic, front) in apps {
             if !ic.is_null() {
-                mac::draw_icon(dc, *ic, x as f32, sc(TOP) as f32, sc(ICON) as f32, 0.0);
+                mac::draw_icon(dc, ic.raw(), x as f32, sc(TOP) as f32, sc(ICON) as f32, 0.0);
             }
             if *front {
                 let d = sc(5) as f32 / 2.0;

@@ -76,13 +76,9 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             wash(dc, tile(x, l.bw), if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
             let s = (app_rest * (0.7 + 0.3 * appear(key))).round();
             let lift = hop(key, !b.wins.is_empty(), att && attention_mode() == attention::Mode::Blink) * sc(4) as f32;
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
-            };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
-            if !ic.is_null() {
-                draw_icon(dc, ic, (cx - s / 2.0).round(), ((h as f32 - s) / 2.0 - sc(1) as f32 - lift).round(), s, tp);
+            let (ix, iy) = ((cx - s / 2.0).round(), ((h as f32 - s) / 2.0 - sc(1) as f32 - lift).round());
+            if !b.icon.is_null() && !draw_icon(dc, b.icon.raw(), ix, iy, s, tp) {
+                draw_icon(dc, AppIcon::generic().raw(), ix, iy, s, tp); // never a blank button (#91)
             }
             if !b.wins.is_empty() && i18n::style::glass_cfg().dots {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);

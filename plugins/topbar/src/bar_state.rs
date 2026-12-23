@@ -89,13 +89,13 @@ pub(crate) struct Pin {
     pub(crate) target: String, // lower-case exe path, "" if unknown
     pub(crate) args: String,   // what the shortcut passes to it (browser profile), "" if none
     pub(crate) aumid: String,  // lower-case AppUserModelID the shortcut carries (a browser profile's own, #132), "" if none
-    pub(crate) icon: HICON,
+    pub(crate) icon: AppIcon, // null while the shell has none for it
     pub(crate) file_manager: bool,
 }
 pub(crate) struct Btn {
     pub(crate) pin: Option<usize>,
     pub(crate) wins: Vec<HWND>,
-    pub(crate) icon: HICON, // the window's icon for unpinned buttons, looked up on refresh, not every animation frame
+    pub(crate) icon: AppIcon, // what is drawn: the pin's or the window's, looked up on refresh, not every animation frame; null only for Start
     pub(crate) mon: isize, // the other monitor whose bar alone shows it; 0 = the main bar
     pub(crate) title: String,
 }

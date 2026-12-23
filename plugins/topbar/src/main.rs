@@ -23,6 +23,7 @@ mod app_icon; // the app-icon size rule, pure so it can be tested on any host
 mod clip;
 mod rec; // screen recording into an MP4 file
 mod icon_contrast;
+mod icon_handle; // the icons the bar keeps: its own copies, whatever a window does with its own
 mod widgets; // the mods' widgets on the bar
 mod emoji;
 mod hist;
@@ -112,6 +113,7 @@ use taskbar::*;
 use placement::*;
 use apps::*;
 use pins::*;
+use icon_handle::{AppIcon, Kind};
 pub(crate) use buttons::*;
 pub(crate) use power::*;
 use anim::*;

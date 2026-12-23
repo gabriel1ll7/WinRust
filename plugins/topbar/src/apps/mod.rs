@@ -4,11 +4,13 @@
 use super::*;
 
 const MAX_AUMID_RETRIES: u8 = 3;
+const ICON_RETRY_GAP: u64 = 2_000; // ms between two tries of an icon the shell did not have: never one try a repaint
+const ICON_RETRY_LATER: u64 = 60_000; // and after MAX_AUMID_RETRIES of them, for a program file (its drive may come back)
 
 thread_local! {
     pub(super) static EXE_CACHE: RefCell<HashMap<usize, (u32, String)>> = RefCell::new(HashMap::new()); // hwnd -> (pid, exe): refresh runs twice a second
-    pub(super) static EXE_ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new()); // crisp icons of running apps, by exe
-    static AUMID_FAILS: RefCell<HashMap<(String, i32), u8>> = RefCell::new(HashMap::new()); // bounded retries for transient shell:AppsFolder failures, keyed by (aumid, px)
+    static EXE_ICONS: RefCell<HashMap<(String, i32), AppIcon>> = RefCell::new(HashMap::new()); // crisp icons of apps by (exe or app id, px): every monitor's scale has its own
+    static ICON_FAILS: RefCell<HashMap<(String, i32), (u8, u64)>> = RefCell::new(HashMap::new()); // failed loads of those: (how many, when the last one was)
 }
 
 
@@ -20,10 +22,10 @@ mod msix;
 
 pub(crate) use exe::{exe_of, exe_raw, collect, hidden_window_of, expand_env, lnk_path, read_link, lnk_target};
 use exe::resolve_cmd;
-pub(crate) use icons::{lnk_icon_at, lnk_icon, icon_px, labeled_icon_cap, item_icon, reload_icons};
+pub(crate) use icons::{lnk_icon_at, lnk_icon, icon_px, labeled_icon_cap, item_icon, pin_icon, load_pin_icons, forget_spare_icons, reload_icons};
 use icons::msix_exe_icon;
 pub(crate) use process::{end_app};
-pub(crate) use win_icon::{is_app_frame, win_icon, store_frame_aumid, store_icon_at, proc_aumid};
+pub(crate) use win_icon::{is_app_frame, win_icon, cached_exe_icon, store_frame_aumid, store_icon_at, proc_aumid};
 pub(crate) use msix::{msix_family, fix_msix_pin, package_dir, pin_order_file, save_pin_order, pin_key, lnk_aumid, win_relaunch_icon, win_relaunch_name, relaunch_icon, win_aumid};
 #[cfg(test)]
 pub(crate) use exe::app_style;
@@ -32,7 +34,7 @@ use icons::{is_apps_folder};
 #[cfg(test)]
 use process::{may_sweep_descendants};
 #[cfg(test)]
-use win_icon::{cached_aumid_icon, cached_icon_with, own_app_id, store_aumid};
+use win_icon::{cached_aumid_icon, cached_icon_with, own_app_id, retry_due, store_aumid};
 
 #[cfg(test)]
 mod tests {
@@ -80,46 +82,77 @@ mod tests {
     #[test]
     fn cached_aumid_icon_retries_up_to_limit_per_size_and_caches_non_null() {
         let key = "test:sticky-notes-icon";
-        EXE_ICONS.with_borrow_mut(|m| { m.remove(key); });
-        AUMID_FAILS.with_borrow_mut(|m| { m.remove(&(key.to_string(), 24)); });
-
+        let now = Cell::new(100_000u64);
+        let clock = || now.get();
         let mut calls = 0;
-        let first = unsafe { cached_aumid_icon(key, 24, || { calls += 1; null_mut() }) };
+        let first = unsafe { cached_aumid_icon(key, 24, clock, || { calls += 1; null_mut() }) };
         assert!(first.is_null());
         assert_eq!(calls, 1);
+        assert!(unsafe { cached_aumid_icon(key, 24, clock, || { calls += 1; null_mut() }) }.is_null());
+        assert_eq!(calls, 1, "a repaint right after does not ask the shell again");
 
-        let (mut a, mut b) = (1u8, 2u8);
-        let fake: HICON = std::ptr::from_mut(&mut a).cast();
-        let other: HICON = std::ptr::from_mut(&mut b).cast();
-        let second = unsafe { cached_aumid_icon(key, 24, || { calls += 1; fake }) };
-        assert_eq!(second, fake);
+        now.set(now.get() + ICON_RETRY_GAP);
+        let fake = unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) };
+        let second = unsafe { cached_aumid_icon(key, 24, clock, || { calls += 1; fake }) };
+        assert_eq!(second.raw(), fake);
         assert_eq!(calls, 2, "a transient null must retry");
 
-        let third = unsafe { cached_aumid_icon(key, 24, || { calls += 1; other }) };
-        assert_eq!(third, fake);
+        let third = unsafe { cached_aumid_icon(key, 24, clock, || { calls += 1; null_mut() }) };
+        assert_eq!(third.raw(), fake);
         assert_eq!(calls, 2, "a loaded icon should be served from cache");
 
-        EXE_ICONS.with_borrow_mut(|m| { m.remove(key); });
-        AUMID_FAILS.with_borrow_mut(|m| { m.remove(&(key.to_string(), 24)); });
-
         let fail_key = "test:sticky-notes-fail-cap";
-        EXE_ICONS.with_borrow_mut(|m| { m.remove(fail_key); });
-        AUMID_FAILS.with_borrow_mut(|m| {
-            m.remove(&(fail_key.to_string(), 24));
-            m.remove(&(fail_key.to_string(), 36));
-        });
         let mut fail_calls = 0;
         for _ in 0..(MAX_AUMID_RETRIES + 2) {
-            assert!(unsafe { cached_aumid_icon(fail_key, 24, || { fail_calls += 1; null_mut() }) }.is_null());
+            now.set(now.get() + ICON_RETRY_LATER);
+            assert!(unsafe { cached_aumid_icon(fail_key, 24, clock, || { fail_calls += 1; null_mut() }) }.is_null());
         }
         assert_eq!(fail_calls, MAX_AUMID_RETRIES as usize, "persistent failures must stop retrying after the cap");
         let mut other_scale_calls = 0;
-        assert!(unsafe { cached_aumid_icon(fail_key, 36, || { other_scale_calls += 1; null_mut() }) }.is_null());
+        assert!(unsafe { cached_aumid_icon(fail_key, 36, clock, || { other_scale_calls += 1; null_mut() }) }.is_null());
         assert_eq!(other_scale_calls, 1, "failures at one icon size must not lock out another size");
-        AUMID_FAILS.with_borrow_mut(|m| {
-            m.remove(&(fail_key.to_string(), 24));
-            m.remove(&(fail_key.to_string(), 36));
-        });
+    }
+
+    #[test]
+    fn a_program_icon_that_failed_is_asked_for_again_later() {
+        let later = Some(ICON_RETRY_LATER);
+        assert!(retry_due(0, 0, later));
+        assert!(!retry_due(1, ICON_RETRY_GAP - 1, later) && retry_due(1, ICON_RETRY_GAP, later));
+        assert!(!retry_due(MAX_AUMID_RETRIES, ICON_RETRY_LATER - 1, later) && retry_due(MAX_AUMID_RETRIES, ICON_RETRY_LATER, later));
+        assert!(!retry_due(MAX_AUMID_RETRIES, u64::MAX, None));
+    }
+
+    #[test]
+    fn a_pin_keeps_its_icon_when_the_shell_fails_and_takes_a_new_one_when_it_recovers() {
+        let pin = |lnk: &str, icon| Pin { lnk: wide(lnk), target: String::new(), args: String::new(), aumid: String::new(), icon, file_manager: false };
+        let key = |lnk: &str| (format!("pin:{lnk}|"), icon_px());
+        let made = || AppIcon::own(unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) }, Kind::App);
+        let (old, new) = (made(), made());
+        PINS.set(vec![pin("test:a.lnk", old.clone()), pin("test:b.lnk", AppIcon::default())]);
+        for lnk in ["test:a.lnk", "test:b.lnk"] {
+            ICON_FAILS.with_borrow_mut(|m| m.insert(key(lnk), (1, u64::MAX))); // just failed: the shell is not asked
+        }
+        let shown = || PINS.with_borrow(|p| p.iter().map(|p| p.icon.raw()).collect::<Vec<_>>());
+        unsafe { load_pin_icons(true) };
+        assert_eq!(shown(), [old.raw(), null_mut()]);
+        EXE_ICONS.with_borrow_mut(|m| m.extend(["test:a.lnk", "test:b.lnk"].map(|l| (key(l), new.clone()))));
+        unsafe { load_pin_icons(false) };
+        assert_eq!(shown(), [old.raw(), new.raw()], "only the missing one is looked up on a refresh");
+        unsafe { load_pin_icons(true) };
+        assert_eq!(shown(), [new.raw(), new.raw()]);
+        PINS.take();
+    }
+
+    #[test]
+    fn a_display_change_drops_only_the_cached_icons_nothing_shows() {
+        let made = || AppIcon::own(unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) }, Kind::Exe);
+        let shown = made();
+        let key = |name: &str, px| (name.to_string(), px);
+        EXE_ICONS.with_borrow_mut(|m| m.extend([(key("test:shown", 24), shown.clone()), (key("test:shown", 42), made())]));
+        ICON_FAILS.with_borrow_mut(|m| m.insert(key("test:failed", 42), (MAX_AUMID_RETRIES, 0)));
+        forget_spare_icons();
+        assert_eq!(EXE_ICONS.with_borrow(|m| m.keys().cloned().collect::<Vec<_>>()), [key("test:shown", 24)]);
+        assert!(ICON_FAILS.with_borrow(|m| m.is_empty()));
     }
 
     #[test]
@@ -134,24 +167,19 @@ mod tests {
 
     #[test]
     fn exe_icon_cache_releases_borrow_across_reentrant_load() {
-        let cache = RefCell::new(HashMap::<String, usize>::new());
-        let destroyed = RefCell::new(Vec::<usize>::new());
-        let got = cached_icon_with(
-            &cache,
-            "a.exe",
-            || {
-                let inner_other = cached_icon_with(&cache, "b.exe", || 20, |v| v == 0, |v| destroyed.borrow_mut().push(v));
-                assert_eq!(inner_other, 20);
-                let inner_same = cached_icon_with(&cache, "a.exe", || 10, |v| v == 0, |v| destroyed.borrow_mut().push(v));
-                assert_eq!(inner_same, 10);
-                11
-            },
-            |v| v == 0,
-            |v| destroyed.borrow_mut().push(v),
-        );
-        assert_eq!(got, 10);
-        assert_eq!(*destroyed.borrow(), vec![11]);
-        assert_eq!(cache.borrow().get("a.exe").copied(), Some(10));
-        assert_eq!(cache.borrow().get("b.exe").copied(), Some(20));
+        let cache = RefCell::new(HashMap::<String, std::rc::Rc<usize>>::new());
+        let load = |key: &str, v: usize| cached_icon_with(&cache, &key.to_string(), || Some(std::rc::Rc::new(v)));
+        let duplicate = std::rc::Rc::new(11);
+        let got = cached_icon_with(&cache, &"a.exe".to_string(), || {
+            assert_eq!(load("b.exe", 20).as_deref(), Some(&20));
+            assert_eq!(load("a.exe", 10).as_deref(), Some(&10));
+            Some(duplicate.clone())
+        });
+        assert_eq!(got.as_deref(), Some(&10));
+        assert_eq!(std::rc::Rc::strong_count(&duplicate), 1, "the duplicate is dropped");
+        assert_eq!(cache.borrow().get("a.exe").map(|v| **v), Some(10));
+        assert_eq!(cache.borrow().get("b.exe").map(|v| **v), Some(20));
+        assert!(cached_icon_with(&cache, &"c.exe".to_string(), || None).is_none());
+        assert!(!cache.borrow().contains_key("c.exe"), "a failure is not kept");
     }
 }

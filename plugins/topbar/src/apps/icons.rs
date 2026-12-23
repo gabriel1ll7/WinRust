@@ -148,36 +148,43 @@ pub(crate) unsafe fn item_icon(path: &str, px: i32) -> HICON {
     ic
 }
 
+/// The icon of a pin at this scale's size, cached. The pin of a file manager that replaces Explorer takes its icon from
+/// that program, as `load_pins` does.
+pub(crate) unsafe fn pin_icon(lnk: &[u16], target: &str, file_manager: bool) -> AppIcon {
+    let program = if file_manager { wide(target) } else { Vec::new() };
+    let lnk = if file_manager { &program[..] } else { lnk };
+    cached_exe_icon(&format!("pin:{}|{target}", wstr_of(lnk)), icon_px(), || lnk_icon(lnk, target))
+}
+
+/// Loads the pins' icons: of `all` of them (the size changed) or those still missing. One the shell fails to give now
+/// keeps what it has.
+pub(crate) unsafe fn load_pin_icons(all: bool) {
+    let want: Vec<(Vec<u16>, String, bool)> = PINS.with_borrow(|pins| pins.iter().filter(|p| all || p.icon.is_null()).map(|p| (p.lnk.clone(), p.target.clone(), p.file_manager)).collect());
+    for (lnk, target, manager) in want {
+        let icon = pin_icon(&lnk, &target, manager); // the shell may run our own messages here: PINS is not borrowed
+        if icon.is_null() {
+            continue;
+        }
+        PINS.with_borrow_mut(|pins| if let Some(p) = pins.iter_mut().find(|p| p.lnk == lnk && p.target == target) { p.icon = icon });
+    }
+}
+
+/// Drops the cached icons nothing shows (of scales no monitor may have any more) and lets the failed ones be asked for again.
+pub(crate) fn forget_spare_icons() {
+    EXE_ICONS.with_borrow_mut(|m| m.retain(|_, ic| ic.is_shared()));
+    ICON_FAILS.take();
+}
+
 /// Recreate cached app icons after the size changes so they remain crisp.
 pub(crate) unsafe fn reload_icons() {
-    // Shell icon resolution can pump COM messages. Keep the old icons alive until all calls have returned.
-    let keys: Vec<_> = PINS.with_borrow(|pins| pins.iter().map(|p| (p.lnk.clone(), p.target.clone())).collect());
-    let loaded: Vec<_> = keys.into_iter().map(|(lnk, target)| {
-        let icon = lnk_icon(&lnk, &target);
-        (lnk, target, icon)
-    }).collect();
+    EXE_ICONS.take();
+    ICON_FAILS.take();
+    load_pin_icons(true);
+    // read again at once, but what each window shows now stays until there is something as good
+    META.with_borrow_mut(|m| m.values_mut().flatten().for_each(|e| e.at = 0));
+    // after the shell calls above, which can run our own paint messages: nothing drawn from the icons destroyed next stays
     mac::forget_icons();
     icon_contrast::clear_cache();
-    PINS.with_borrow_mut(|pins| {
-        for (lnk, target, icon) in loaded {
-            if icon.is_null() { continue; }
-            if let Some(pin) = pins.iter_mut().find(|p| p.lnk == lnk && p.target == target) {
-                if !pin.icon.is_null() { DestroyIcon(pin.icon); }
-                pin.icon = icon;
-            } else {
-                DestroyIcon(icon);
-            }
-        }
-    });
-    EXE_ICONS.with_borrow_mut(|icons| {
-        for icon in icons.values() {
-            if !icon.is_null() { DestroyIcon(*icon); }
-        }
-        icons.clear();
-    });
-    AUMID_FAILS.with_borrow_mut(|m| m.clear());
-    META.with_borrow_mut(|m| m.clear());
     fly::clear_icons();
-    second::clear_icons();
     refresh_buttons();
 }

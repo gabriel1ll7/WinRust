@@ -59,8 +59,7 @@ pub(super) unsafe fn unpin(i: usize) {
     let Some(p) = PINS.with_borrow_mut(|p| (i < p.len()).then(|| p.remove(i))) else { return };
     if p.file_manager {
         // Leave the original shortcuts usable in Windows and if replacement is disabled.
-        if set_manager_unpinned(true) { DestroyIcon(p.icon); }
-        else { PINS.with_borrow_mut(|pins| pins.insert(i, p)); }
+        if !set_manager_unpinned(true) { PINS.with_borrow_mut(|pins| pins.insert(i, p)); }
         return;
     }
     let n = p.lnk.iter().position(|&c| c == 0).unwrap_or(p.lnk.len());
@@ -77,7 +76,6 @@ pub(super) unsafe fn unpin(i: usize) {
     if lnk.parent().is_some_and(real_dir) {
         let _ = std::fs::remove_file(lnk);
     }
-    DestroyIcon(p.icon);
 }
 
 /// Arguments of a shortcut ("" if none).
@@ -154,7 +152,7 @@ pub(super) unsafe fn pin_exe(path: &str, args: &str) {
         if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
             let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
         }
-        let icon = lnk_icon(&lnk, exe);
+        let icon = AppIcon::own(lnk_icon(&lnk, exe), Kind::App);
         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon, file_manager: manager.is_some() }));
     }
 }

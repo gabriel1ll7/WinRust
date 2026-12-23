@@ -85,13 +85,13 @@ pub(super) unsafe fn app_menu_on(hwnd: HWND, h: i32, on: Option<(i32, HWND, bool
         Jump(usize),
         Caption,
     }
-    let (wins, pin, bicon) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon)).unwrap_or((vec![], None, null_mut())));
+    let (wins, pin, icon) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon.clone()))).unwrap_or_default();
     let exe = wins.first().map(|&w| exe_of(w)).unwrap_or_default();
     // Snapshot the pin before calling the shell. A pin can move or disappear while the menu is open.
-    let (lnk, picon, manager_pin, has_target, program, package, terminal) = pin.and_then(|p| PINS.with_borrow(|pins| {
+    let (lnk, manager_pin, has_target, program, package, terminal) = pin.and_then(|p| PINS.with_borrow(|pins| {
         let x = pins.get(p)?;
         let package = x.aumid.contains('!').then(|| x.aumid.clone());
-        Some((wstr_of(&x.lnk), x.icon, x.file_manager, !x.target.is_empty(), winrust_common::launch::is_program(&x.target), package, fly::Launcher::terminal_pin(x)))
+        Some((wstr_of(&x.lnk), x.file_manager, !x.target.is_empty(), winrust_common::launch::is_program(&x.target), package, fly::Launcher::terminal_pin(x)))
     })).unwrap_or_default();
     let manager = file_manager::replacement().filter(|_| manager_pin || (pin.is_none() && wins.first().is_some_and(|&w| file_manager::window(w, &exe))));
     let launch = if let Some(rx) = &manager { rx.to_string_lossy().into_owned() } else if lnk.is_empty() { exe.clone() } else { lnk.clone() };
@@ -110,14 +110,16 @@ pub(super) unsafe fn app_menu_on(hwnd: HWND, h: i32, on: Option<(i32, HWND, bool
         (n, true) => tf!("Закреплено · {}", "Pinned · {}", ja: "固定済み · {}", pt: "Fixado · {}", zh: "已固定 · {}", es: "Anclado · {}", de: "Angeheftet · {}", fr: "Épinglé · {}", tr: "Sabitlenmiş · {}", tw: "已釘選 · {}", uk: "Закріплено · {}", windows_ru(n)),
         (n, false) => tf!("Запущено · {}", "Running · {}", ja: "実行中 · {}", pt: "Em execução · {}", zh: "运行中 · {}", es: "En ejecución · {}", de: "Aktiv · {}", fr: "En cours · {}", tr: "Çalışıyor · {}", tw: "執行中 · {}", uk: "Запущено · {}", windows_ru(n)),
     };
-    let icon = if picon.is_null() { bicon } else { picon };
     let admin = if !lnk.is_empty() {
         terminal.or_else(|| fly::Launcher::for_pin(&launch, manager.is_some() || program, package.as_deref().unwrap_or_default()))
     } else { None };
     let mut items: Vec<(fly::MItem, A)> = Vec::with_capacity(8 + wins.len().min(6));
+    let mut held = vec![icon.clone()];
     if wins.len() > 1 {
         for &w in wins.iter().take(6) {
-            items.push((fly::MItem { icon: icon_of(w), ..fly::MItem::new(win_title(w)).closable() }, A::Win(w)));
+            let own = window_icon(w, &AppIcon::default());
+            items.push((fly::MItem { icon: own.raw(), ..fly::MItem::new(win_title(w)).closable() }, A::Win(w)));
+            held.push(own);
         }
     }
     // the app's own jump list, as on the Windows taskbar: its categories ("Recently closed"), then its tasks ("New
@@ -192,7 +194,10 @@ pub(super) unsafe fn app_menu_on(hwnd: HWND, h: i32, on: Option<(i32, HWND, bool
         Some((cx, ..)) => cx,
         None => tip_cx(&bar_layout(hwnd), h),
     };
-    fly::menu(cx, Some((icon, "", name, sub)), items, move |i| {
+    // the menu draws bare handles: they stay ours until the next one opens
+    thread_local!(static HELD: RefCell<Vec<AppIcon>> = const { RefCell::new(Vec::new()) });
+    HELD.set(held);
+    fly::menu(cx, Some((icon.raw(), "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
                 bring(w);

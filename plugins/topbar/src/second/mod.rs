@@ -14,9 +14,6 @@ thread_local! {
     // the scale the rest of the bar (and the shared icon caches) run at, noted while a bar is drawn at its own monitor's scale
     static BASE: Cell<f32> = const { Cell::new(1.0) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
-    // icon caches of the other scales (scale in percent): the shared ones hold icons rendered at the main bar's pixel size,
-    // and a 24 px icon stretched over 42 px is jagged, so each scale gets icons rendered at its own size
-    pub(super) static ICONS: RefCell<HashMap<i32, HashMap<String, HICON>>> = RefCell::new(HashMap::new());
     pub(super) static HOT: Cell<(HWND, i32)> = const { Cell::new((null_mut(), NONE)) };
     static HIDDEN: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) }; // (read at, the displays without a bar)
     pub(super) static APPLIED: RefCell<Option<String>> = const { RefCell::new(None) }; // the list the bars and taskbars follow now
@@ -134,54 +131,19 @@ pub(super) unsafe fn at_monitor<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// The icon of a button at this monitor's own pixel size (`fallback`, the one the shared caches hold, when the scale is the
-/// main bar's anyway or the shell has none): pins by their shortcut, running apps the way the main bar finds theirs.
-pub(super) unsafe fn crisp_icon(b: &Btn, fallback: HICON) -> HICON {
-    let scale = SCALE.get();
-    if (scale - BASE.get()).abs() < 0.01 {
-        return fallback;
+/// The icon of a button at this monitor's own pixel size: pins by their shortcut, running apps the way the main bar finds
+/// theirs. The shared one when the scale is the main bar's anyway or the shell has nothing as good at this size.
+pub(super) unsafe fn crisp_icon(b: &Btn) -> AppIcon {
+    if (SCALE.get() - BASE.get()).abs() < 0.01 {
+        return b.icon.clone();
     }
-    let key = (scale * 100.0).round() as i32;
-    let ic = match b.pin {
-        Some(p) => {
-            let pin = PINS.with_borrow(|pins| pins.get(p).map(|p| (p.lnk.clone(), p.target.clone(), p.file_manager)));
-            pin.map_or(null_mut(), |(lnk, target, file_manager)| {
-                // the pin of a file manager that replaces Explorer takes its icon from that program, as `load_pins` does
-                let lnk = if file_manager { wide(&target) } else { lnk };
-                let name = format!("pin:{}", wstr_of(&lnk));
-                if let Some(ic) = ICONS.with_borrow(|m| m.get(&key).and_then(|m| m.get(&name)).copied()) {
-                    return ic;
-                }
-                let ic = lnk_icon(&lnk, &target);
-                ICONS.with_borrow_mut(|m| m.entry(key).or_default().insert(name, ic));
-                ic
-            })
-        }
-        None => match b.wins.first() {
-            Some(&w) => {
-                // win_icon fills EXE_ICONS: lend it this scale's cache for the call
-                let mut mine = ICONS.with_borrow_mut(|m| m.remove(&key)).unwrap_or_default();
-                EXE_ICONS.with_borrow_mut(|e| std::mem::swap(e, &mut mine));
-                let ic = win_icon(w, &win_aumid(w));
-                EXE_ICONS.with_borrow_mut(|e| std::mem::swap(e, &mut mine));
-                ICONS.with_borrow_mut(|m| m.insert(key, mine));
-                ic
-            }
-            None => null_mut(),
-        },
+    let pin = b.pin.and_then(|p| PINS.with_borrow(|pins| pins.get(p).map(|p| (p.lnk.clone(), p.target.clone(), p.file_manager))));
+    let own = pin.map_or_else(AppIcon::default, |(lnk, target, file_manager)| pin_icon(&lnk, &target, file_manager));
+    let own = match b.wins.first() {
+        Some(&w) if own.is_null() => win_meta(w).1,
+        _ => own,
     };
-    if ic.is_null() { fallback } else { ic }
-}
-
-/// Drops the icons of the other scales (the size or the theme changed).
-pub(crate) unsafe fn clear_icons() {
-    for (_, m) in ICONS.take() {
-        for (_, ic) in m {
-            if !ic.is_null() {
-                DestroyIcon(ic);
-            }
-        }
-    }
+    if icon_handle::crisper(own.kind(), b.icon.kind()) { own } else { b.icon.clone() }
 }
 
 mod draw;

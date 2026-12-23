@@ -22,7 +22,7 @@ pub(crate) use corner::{corner_hide, corner_place, covered, fit_app, floats};
 #[cfg(test)]
 pub(crate) use corner::corner_wanted;
 pub(crate) use draw::paint;
-pub(crate) use icons::{canvas, draw_icon, draw_icon_temp, forget_icons};
+pub(crate) use icons::{canvas, draw_icon, draw_icon_temp, forget_bitmaps, forget_icons};
 pub(crate) use labels::{app_name, clock_line, label, real_name};
 pub(crate) use shapes::{field, fill_round, hair, wash};
 pub(crate) use system::{dib, draw_avatar, power_with_update, radius, update_waits, user_name, welcome};

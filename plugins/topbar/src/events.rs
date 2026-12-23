@@ -113,9 +113,23 @@ pub(super) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
         0x800C => (uncombine() && known()) || (!known() && top()),            // title set: update labels or add a newly titled window
         _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
     };
-    if relevant && !WIN_DIRTY.replace(true) {
+    if relevant {
+        request_refresh();
+    }
+}
+
+/// Looks at the windows again in ~30 ms, once for everything that happens until then.
+pub(super) unsafe fn request_refresh() {
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() && !WIN_DIRTY.replace(true) {
         SetTimer(bar, 8, 30, None);
     }
+}
+
+/// What a button shows and on which monitor's bar: a window that only changed monitors is a change too.
+unsafe fn hash_button(b: &Btn, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    (b.pin, b.icon.raw() as usize, b.mon, &b.title, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(h);
 }
 
 /// Hash of the window buttons, tray icons and system status.
@@ -123,9 +137,9 @@ pub(super) unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::devbat::list().hash(&mut h);
-    BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, &b.title, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
+    BTNS.with_borrow(|b| b.iter().for_each(|b| hash_button(b, &mut h)));
     (uncombine(), GetForegroundWindow() as usize, BAT.get(), (CHARGING.load(Relaxed), SAVER.load(Relaxed)), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), i18n::style::glass_cfg(), i18n::style::icon_size(), i18n::style::custom_colors()).hash(&mut h);
-    PINS.with_borrow(|pins| pins.iter().for_each(|p| (p.icon as usize, p.file_manager).hash(&mut h)));
+    PINS.with_borrow(|pins| pins.iter().for_each(|p| (p.icon.raw() as usize, p.file_manager).hash(&mut h)));
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()
 }
@@ -141,4 +155,21 @@ pub(super) unsafe fn keys(vks: &[u16]) {
     };
     vks.iter().for_each(|&v| send(v, false));
     vks.iter().rev().for_each(|&v| send(v, true));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::Hasher;
+
+    #[test]
+    fn a_window_that_only_changes_monitors_is_drawn_again() {
+        let sig = |mon| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            unsafe { hash_button(&Btn { pin: None, wins: vec![], icon: AppIcon::default(), mon, title: "win".into() }, &mut h) };
+            h.finish()
+        };
+        assert_eq!(sig(1), sig(1));
+        assert_ne!(sig(0), sig(1));
+    }
 }

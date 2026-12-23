@@ -1,10 +1,23 @@
 use super::*;
 
-pub(super) unsafe fn win_meta(w: HWND) -> (String, HICON) {
+/// The best icon a window (its entries in META) showed as the same app, of this size if there are several.
+pub(crate) fn last_icon(list: &[Meta], pid: u32, px: i32, aumid: &str) -> AppIcon {
+    list.iter().filter(|e| e.pid == pid && e.aumid == aumid).max_by_key(|e| (e.icon.kind(), e.px == px)).map_or_else(AppIcon::default, |e| e.icon.clone())
+}
+
+/// The icon last read for `w`, null if none. Asks the window nothing.
+pub(crate) unsafe fn known_icon(w: HWND) -> AppIcon {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
-    let now = now_ms();
-    if let Some(v) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid && now.saturating_sub(e.1) < META_TTL).map(|e| (e.2.clone(), e.3))) {
+    META.with_borrow(|m| m.get(&(w as usize)).and_then(|l| l.iter().filter(|e| e.pid == pid).max_by_key(|e| e.at)).map_or_else(AppIcon::default, |e| e.icon.clone()))
+}
+
+/// The window's AppUserModelID and its icon at this scale's size.
+pub(crate) unsafe fn win_meta(w: HWND) -> (String, AppIcon) {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    let (now, px, key) = (now_ms(), icon_px(), w as usize);
+    if let Some(v) = META.with_borrow(|m| m.get(&key)?.iter().find(|e| e.pid == pid && e.px == px && now.saturating_sub(e.at) < META_TTL).map(|e| (e.aumid.clone(), e.icon.clone()))) {
         return v;
     }
     let aumid = match win_aumid(w) {
@@ -12,15 +25,18 @@ pub(super) unsafe fn win_meta(w: HWND) -> (String, HICON) {
         id if is_app_frame(&exe_of(w)) => store_frame_aumid(w, "").map_or(id, |s| s.to_lowercase()),
         id => id,
     };
-    let v = (aumid.clone(), win_icon(w, &aumid));
+    let last = META.with_borrow(|m| m.get(&key).map_or_else(AppIcon::default, |l| last_icon(l, pid, px, &aumid)));
+    let (new, missed) = win_icon(w, &aumid, &last);
+    let icon = if icon_handle::keep_last(last.kind(), new.kind(), missed) { last } else { new };
     META.with_borrow_mut(|m| {
-        if m.len() > 512 {
-            m.clear(); // closed windows never leave on their own
-            mac::forget_icons();
+        let list = m.entry(key).or_default();
+        list.retain(|e| e.pid == pid && e.aumid == aumid && e.px != px);
+        if list.len() >= 4 {
+            list.remove(0); // sizes no monitor uses any more
         }
-        m.insert(w as usize, (pid, now, v.0.clone(), v.1));
+        list.push(Meta { pid, px, at: now, aumid: aumid.clone(), icon: icon.clone() });
     });
-    v
+    (aumid, icon)
 }
 
 /// A minimized window that Windows left as a caption stub on the desktop (it sits at the bottom left with its restore /
@@ -105,6 +121,7 @@ pub(crate) fn refresh_status() {
         });
         if gone {
             fly_refresh(); // the open overflow flyout kept drawing the dead icon until the pointer moved over it (#737)
+            icon_contrast::clear_cache(); // their handles are given out again
         }
         sync_host(); // kept in front of explorer's Shell_TrayWnd, over the bar
     }

@@ -73,4 +73,5 @@ pub(super) unsafe fn next_monitor(w: HWND) {
         ShowWindow(w, SW_MAXIMIZE);
     }
     bring(w);
+    request_refresh(); // no window event tells of the move when it was in front already
 }

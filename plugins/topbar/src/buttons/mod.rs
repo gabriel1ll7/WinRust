@@ -6,9 +6,18 @@ use super::*;
 pub(super) static SHELL_EXPLORER: AtomicBool = AtomicBool::new(true); // Explorer is the shell, even without a taskbar of its own
 thread_local! {
     pub(super) static TICK: Cell<u32> = const { Cell::new(0) };
-    // hwnd -> (pid, when read, AppUserModelID, icon): the AUMID is a COM call and a host app's icon up to two 40 ms
+    // by hwnd, one entry for each icon size asked for: the AUMID is a COM call and a host app's icon up to three 40 ms
     // WM_GETICON round trips, too much for every refresh; re-read after META_TTL (apps set both shortly after start)
-    pub(super) static META: RefCell<HashMap<usize, (u32, u64, String, HICON)>> = RefCell::new(HashMap::new());
+    pub(super) static META: RefCell<HashMap<usize, Vec<Meta>>> = RefCell::new(HashMap::new());
+}
+
+/// What a window said about itself.
+pub(crate) struct Meta {
+    pub(crate) pid: u32,
+    pub(crate) px: i32,
+    pub(crate) at: u64, // when read
+    pub(crate) aumid: String,
+    pub(crate) icon: AppIcon,
 }
 
 
@@ -19,11 +28,11 @@ mod layout;
 
 pub(crate) use build::{refresh_buttons, in_seen_order, mon_id, primary_n};
 #[cfg(test)]
-pub(crate) use build::by_monitor;
+pub(crate) use build::{by_monitor, fill_icon};
 pub(crate) use status::{refresh, refresh_windows, refresh_status};
-use status::win_meta;
+pub(crate) use status::{known_icon, win_meta};
 #[cfg(test)]
-pub(crate) use status::announce_due;
+pub(crate) use status::{announce_due, last_icon};
 pub(crate) use drag::{slot_key, compute_widths, slide_x, button_key, key_for_button, save_button_order, reorder_buttons, drag_target};
 #[cfg(test)]
 pub(crate) use drag::{move_item, drag_slot};

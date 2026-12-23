@@ -97,21 +97,15 @@ pub(crate) unsafe fn under(pt: POINT) -> bool {
     })
 }
 
-/// The apps that run, in the dock's order: their icon and whether the window in front is theirs.
-unsafe fn running() -> Vec<(HICON, bool)> {
+/// The apps that run, in the dock's order: their icon (kept alive until the notch is drawn) and whether the window in
+/// front is theirs.
+unsafe fn running() -> Vec<(AppIcon, bool)> {
     let fg = GetForegroundWindow();
     BTNS.with_borrow(|b| {
         b.iter()
             .filter(|b| !b.wins.is_empty() && b.mon == 0)
             .take(MAX_APPS)
-            .map(|b| {
-                let ic = match b.pin {
-                    Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                    None => b.icon,
-                };
-                let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
-                (ic, b.wins.contains(&fg))
-            })
+            .map(|b| (b.icon.clone(), b.wins.contains(&fg)))
             .collect()
     })
 }
@@ -190,7 +184,7 @@ pub(crate) unsafe fn update() {
     }
     words.push((time, p_.text));
     let mut hs = std::collections::hash_map::DefaultHasher::new();
-    (apps.iter().map(|(i, f)| (*i as isize, *f)).collect::<Vec<_>>(), &words, SCALE.get().to_bits(), p_.accent, p_.text).hash(&mut hs);
+    (apps.iter().map(|(i, f)| (i.raw() as isize, *f)).collect::<Vec<_>>(), &words, SCALE.get().to_bits(), p_.accent, p_.text).hash(&mut hs);
     (g.liquid, g.tint, g.clarity, g.round, winrust_common::style::mac_light()).hash(&mut hs);
     let sig = hs.finish() | 1;
     // the glass looks behind itself again when the picture is made anew, and now and then while it rests (not on its

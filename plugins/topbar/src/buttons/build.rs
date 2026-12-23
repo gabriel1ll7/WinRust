@@ -11,8 +11,13 @@ pub(crate) fn refresh_buttons() {
         DestroyIcon(icon);
         false
     }));
+    META.with_borrow_mut(|m| m.retain(|&w, _| unsafe { IsWindow(w as HWND) != 0 })); // closed windows never leave on their own
+    unsafe { load_pin_icons(false); }
     BTNS.set(build_buttons(wins));
-    unsafe { snap_group::refresh(); }
+    unsafe {
+        snap_group::refresh();
+        icon_handle::sweep();
+    }
 }
 
 thread_local! {
@@ -75,8 +80,8 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     } else {
         wins
     };
-    let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0, title: String::new() }];
-    PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut(), mon: 0, title: String::new() })));
+    let mut btns = vec![Btn { pin: None, wins: vec![], icon: AppIcon::default(), mon: 0, title: String::new() }];
+    PINS.with_borrow(|pins| btns.extend(pins.iter().enumerate().map(|(i, p)| Btn { pin: Some(i), wins: vec![], icon: p.icon.clone(), mon: 0, title: String::new() })));
     let active = file_manager::replacement().is_some();
     let manager = PINS.with_borrow(|p| p.iter().position(|p| p.file_manager));
     let mut loose: Vec<HWND> = Vec::new();
@@ -99,9 +104,9 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
         let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
         // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin without one
         // stands for a single web app, never for all of them (#508)
+        let id = unsafe { win_meta(w).0 }; // may run our own messages: PINS is not borrowed
         let pin = PINS.with_borrow(|p| {
             let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].file_manager && !p[i].target.is_empty() && p[i].target == exe).collect();
-            let id = unsafe { win_meta(w).0 };
             if mine.is_empty() {
                 return (0..p.len()).find(|&i| !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
             }
@@ -119,8 +124,8 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
             }
             Some(i) => {
                 let meta_icon = unsafe { win_meta(w).1 };
-                let pin_icon = PINS.with_borrow(|p| p.get(i).map_or(null_mut(), |x| x.icon));
-                let icon = if meta_icon.is_null() { pin_icon } else { meta_icon };
+                let pin_icon = PINS.with_borrow(|p| p.get(i).map_or_else(AppIcon::default, |x| x.icon.clone()));
+                let icon = if meta_icon.kind() <= Kind::Generic && !pin_icon.is_null() { pin_icon } else { meta_icon };
                 btns.push(Btn { pin: None, wins: vec![w], icon, mon: 0, title: unsafe { win_title(w) } });
                 PINS.with_borrow(|p| {
                     if let Some(p) = p.get(i) {
@@ -190,7 +195,10 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
             m if m == main || second::has_bar(m) => m,
             _ => main,
         };
-        (btns, primary) = by_monitor(btns, main, of);
+        (btns, primary) = by_monitor(btns, main, of, |w| unsafe { win_meta(w).1 });
+    }
+    for b in btns.iter_mut().skip(1) {
+        fill_icon(b, |w| unsafe { win_meta(w).1 });
     }
     PRIMARY_N.set(primary);
     btns
@@ -211,17 +219,24 @@ pub(crate) unsafe fn mon_id(mon: HMONITOR) -> isize {
 
 /// One entry per button and monitor, so every index-based click, menu and preview sees only that bar's windows (#350).
 /// The primary bar's entries come first (their number is returned); Start and pins stay on it even without windows.
-pub(crate) fn by_monitor(btns: Vec<Btn>, main: isize, of: impl Fn(HWND) -> isize) -> (Vec<Btn>, usize) {
-    let mut others: Vec<isize> = btns.iter().flat_map(|b| &b.wins).map(|&w| of(w)).filter(|&m| m != main).collect();
+/// `of` is asked once a window: one that moves meanwhile would end up on both bars, or on neither.
+pub(crate) fn by_monitor(btns: Vec<Btn>, main: isize, of: impl Fn(HWND) -> isize, icon: impl Fn(HWND) -> AppIcon) -> (Vec<Btn>, usize) {
+    let at: Vec<Vec<isize>> = btns.iter().map(|b| b.wins.iter().map(|&w| of(w)).collect()).collect();
+    let mut others: Vec<isize> = at.iter().flatten().copied().filter(|&m| m != main).collect();
     others.sort();
     others.dedup();
     let (mut out, mut primary) = (Vec::new(), 0);
     for m in std::iter::once(main).chain(others) {
         for (i, b) in btns.iter().enumerate() {
-            let wins: Vec<HWND> = b.wins.iter().copied().filter(|&w| of(w) == m).collect();
+            let wins: Vec<HWND> = b.wins.iter().zip(&at[i]).filter(|&(_, &x)| x == m).map(|(&w, _)| w).collect();
             // secondary bars draw Start and idle pins from the primary entries
             if !wins.is_empty() || (m == main && (i == 0 || b.pin.is_some())) {
-                out.push(Btn { pin: b.pin, wins, icon: b.icon, mon: if m == main { 0 } else { m }, title: b.title.clone() });
+                // an app's icon is its first window's: here, the first one on this monitor
+                let icon = match wins.first() {
+                    Some(&w) if b.pin.is_none() && b.wins.first() != Some(&w) => icon(w),
+                    _ => b.icon.clone(),
+                };
+                out.push(Btn { pin: b.pin, wins, icon, mon: if m == main { 0 } else { m }, title: b.title.clone() });
             }
         }
         if m == main {
@@ -234,4 +249,14 @@ pub(crate) fn by_monitor(btns: Vec<Btn>, main: isize, of: impl Fn(HWND) -> isize
 /// How many of BTNS the primary bar shows.
 pub(crate) fn primary_n() -> usize {
     PRIMARY_N.get().min(BTNS.with_borrow(|b| b.len()))
+}
+
+/// A button without an icon (a pin the shell had none for) gets its first window's, or the generic picture (#91).
+pub(crate) fn fill_icon(b: &mut Btn, icon: impl Fn(HWND) -> AppIcon) {
+    if b.icon.is_null() {
+        b.icon = b.wins.first().map_or_else(AppIcon::default, |&w| icon(w));
+    }
+    if b.icon.is_null() {
+        b.icon = AppIcon::generic();
+    }
 }

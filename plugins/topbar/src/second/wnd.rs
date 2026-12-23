@@ -158,7 +158,7 @@ pub(super) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DPICHANGED => {
-            clear_icons();
+            forget_spare_icons();
             sync();
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

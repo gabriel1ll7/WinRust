@@ -95,6 +95,17 @@ pub(crate) unsafe fn forget_icons() {
     BMPS.with_borrow_mut(|m| forget_icons_in(m));
 }
 
+/// Drops the bitmaps of the icon handles `gone`, about to be destroyed.
+pub(crate) unsafe fn forget_bitmaps(gone: &[usize]) {
+    BMPS.with_borrow_mut(|m| {
+        for ic in gone {
+            if let Some((b, _)) = m.remove(&(*ic as isize)) {
+                GdipDisposeImage(b as *mut GpImage);
+            }
+        }
+    });
+}
+
 /// A GDI+ canvas over `dc`, smoothing on.
 pub(crate) unsafe fn canvas(dc: HDC) -> *mut GpGraphics {
     let mut g: *mut GpGraphics = null_mut();
@@ -143,13 +154,14 @@ unsafe fn draw_bitmap(dc: HDC, b: *mut GpBitmap, x: f32, y: f32, s: f32, dark: f
     true
 }
 
-/// Draws `ic` at (x, y) `s` px wide, smoothly scaled; `dark` 0..1 dims it (pressed). Falls back to DrawIconEx.
-pub(crate) unsafe fn draw_icon(dc: HDC, ic: HICON, x: f32, y: f32, s: f32, dark: f32) {
+/// Draws `ic` at (x, y) `s` px wide, smoothly scaled; `dark` 0..1 dims it (pressed). Falls back to DrawIconEx. False when
+/// neither could draw it.
+pub(crate) unsafe fn draw_icon(dc: HDC, ic: HICON, x: f32, y: f32, s: f32, dark: f32) -> bool {
     let b = bitmap_of(ic);
     if !b.is_null() && draw_bitmap(dc, b, x, y, s, dark) {
-        return;
+        return true;
     }
-    DrawIconEx(dc, x as i32, y as i32, ic, s as i32, s as i32, 0, null_mut(), DI_NORMAL);
+    DrawIconEx(dc, x as i32, y as i32, ic, s as i32, s as i32, 0, null_mut(), DI_NORMAL) != 0
 }
 
 /// Draws `ic` smoothly at `s` px through a bitmap that is not kept in the handle-keyed cache: for icons that apps and

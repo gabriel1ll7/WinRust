@@ -71,6 +71,7 @@ pub(crate) unsafe fn win_arrow(key: usize, shift: bool) {
     arrow(key, shift);
     windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(ctx);
     snap_group::refresh();
+    request_refresh(); // no window event tells of a move to the next monitor
 }
 
 unsafe fn arrow(key: usize, shift: bool) {

@@ -20,8 +20,8 @@ thread_local! {
 
 pub(crate) use bar::paint;
 pub(crate) use icons::{
-    CHARGING, SAVER, app_mark, battery_color, fill, icon_of, mark_colors, set_mark_color,
-    task_icon, text, tray_attention,
+    CHARGING, SAVER, app_mark, battery_color, fill, mark_colors, set_mark_color,
+    task_icon, text, tray_attention, window_icon,
 };
 pub(crate) use logo::{navigation_px, start_logo};
 pub(crate) use surface::{

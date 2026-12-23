@@ -61,12 +61,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 crate::paint::start_logo(dc, r, 0.0, 0.0);
                 continue;
             }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
-            };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
-            let ic = crisp_icon(b, ic);
+            let icon = crisp_icon(b);
+            let ic = icon.raw();
             if labeled {
                 let isz = icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12)));
                 let (pl, gl) = bar_label_pad();

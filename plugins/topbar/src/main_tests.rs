@@ -682,12 +682,61 @@ mod monitor_tests {
     #[test]
     fn each_bar_gets_its_own_windows() {
         let h = |n: usize| n as HWND;
-        let b = |pin, wins: Vec<HWND>| Btn { pin, wins, icon: null_mut(), mon: 0, title: "win".into() };
+        let b = |pin, wins: Vec<HWND>| Btn { pin, wins, icon: AppIcon::default(), mon: 0, title: "win".into() };
         // window numbers double as their monitor: 1 = primary, 2 = the other one
-        let (out, primary) = by_monitor(vec![b(None, vec![]), b(Some(0), vec![h(2)]), b(None, vec![h(1), h(2)])], 1, |w| w as isize);
+        let (out, primary) = by_monitor(vec![b(None, vec![]), b(Some(0), vec![h(2)]), b(None, vec![h(1), h(2)])], 1, |w| w as isize, |_| AppIcon::default());
         let got: Vec<(isize, usize, &str)> = out.iter().map(|b| (b.mon, b.wins.len(), b.title.as_str())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0, "win"), (0, 0, "win"), (0, 1, "win"), (2, 1, "win"), (2, 1, "win")]);
+    }
+
+    #[test]
+    fn a_window_moving_during_the_build_is_on_exactly_one_bar() {
+        let asked = Cell::new(0);
+        // a new answer every time, as while the window crosses from one monitor to the other
+        let of = |_: HWND| { asked.set(asked.get() + 1); 1 + asked.get() % 2 };
+        let b = |wins| Btn { pin: None, wins, icon: AppIcon::default(), mon: 0, title: String::new() };
+        for main in [1, 2] {
+            asked.set(0);
+            let (out, _) = by_monitor(vec![b(vec![]), b(vec![7 as HWND])], main, of, |_| AppIcon::default());
+            assert_eq!(asked.get(), 1);
+            assert_eq!(out.iter().map(|b| b.wins.len()).sum::<usize>(), 1);
+        }
+    }
+
+    #[test]
+    fn each_bar_draws_an_app_with_the_icon_of_its_own_window() {
+        let made = || AppIcon::own(unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) }, Kind::Window);
+        let (first, second) = (made(), made());
+        let app = Btn { pin: None, wins: vec![1 as HWND, 2 as HWND], icon: first.clone(), mon: 0, title: String::new() };
+        let start = Btn { pin: None, wins: vec![], icon: AppIcon::default(), mon: 0, title: String::new() };
+        let (out, _) = by_monitor(vec![start, app], 1, |w| w as isize, |w| { assert_eq!(w as usize, 2); second.clone() });
+        assert_eq!(out.iter().map(|b| b.icon.raw()).collect::<Vec<_>>(), [null_mut(), first.raw(), second.raw()]);
+    }
+
+    #[test]
+    fn a_button_is_never_without_an_icon() {
+        let made = |kind| AppIcon::own(unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) }, kind);
+        let (pin, window) = (made(Kind::App), made(Kind::Window));
+        let b = |icon, wins| Btn { pin: Some(0), wins, icon, mon: 0, title: String::new() };
+        let shown = |mut b: Btn, of: &AppIcon| { fill_icon(&mut b, |_| of.clone()); b.icon };
+        assert_eq!(shown(b(pin.clone(), vec![1 as HWND]), &window).raw(), pin.raw(), "a pin's own icon comes first");
+        assert_eq!(shown(b(AppIcon::default(), vec![1 as HWND]), &window).raw(), window.raw());
+        assert_eq!(shown(b(AppIcon::default(), vec![1 as HWND]), &AppIcon::default()).kind(), Kind::Generic);
+        assert_eq!(shown(b(AppIcon::default(), vec![]), &window).kind(), Kind::Generic, "an idle pin whose icon is missing");
+    }
+
+    #[test]
+    fn what_a_window_showed_is_reused_only_for_the_same_app() {
+        let icon = AppIcon::own(unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) }, Kind::Exe);
+        let list = [
+            Meta { pid: 5, px: 24, at: 0, aumid: "a".into(), icon: icon.clone() },
+            Meta { pid: 5, px: 42, at: 0, aumid: "a".into(), icon: AppIcon::generic() },
+        ];
+        assert_eq!(last_icon(&list, 5, 24, "a").raw(), icon.raw());
+        assert_eq!(last_icon(&list, 5, 42, "a").raw(), icon.raw(), "the good one of another size beats a stand-in of this one");
+        assert!(last_icon(&list, 6, 24, "a").is_null(), "the handle went to another process");
+        assert!(last_icon(&list, 5, 24, "b").is_null(), "another app in the same process");
     }
 
     #[test]

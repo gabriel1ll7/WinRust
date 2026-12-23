@@ -100,58 +100,46 @@ pub(crate) unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
     winrust_common::dwrite::draw_text(dc, s, r, c, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-pub(crate) unsafe fn icon_of(h: HWND) -> HICON {
+/// Our own copy of the icon window `h` reports, else its program file's stock icon; null if it has neither. `last` (what
+/// this window showed so far) is returned as it is while the window names the handle it was copied from.
+pub(crate) unsafe fn window_icon(h: HWND, last: &AppIcon) -> AppIcon {
+    // none for a handle the app has destroyed already: the next source
+    let ours = |raw: usize| if last.copied_from(raw) { last.clone() } else { AppIcon::copy_of(raw as HICON) };
     for which in [1usize, 2, 0] {
         // ICON_BIG, ICON_SMALL2, ICON_SMALL
-        let mut r = 0usize;
+        let mut raw = 0usize;
         // Do not retry two more variants on a window that already failed to respond.
-        if SendMessageTimeoutW(h, WM_GETICON, which, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 40, &mut r) == 0 {
+        if SendMessageTimeoutW(h, WM_GETICON, which, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 40, &mut raw) == 0 {
+            if last.kind() == Kind::Window {
+                return last.clone(); // busy: its class icon would say less than what it showed
+            }
             break;
         }
-        if r != 0 {
-            return r as HICON;
+        let ic = ours(raw);
+        if !ic.is_null() {
+            return ic;
         }
     }
-    let c = GetClassLongPtrW(h, GCLP_HICON);
-    let c = if c != 0 { c } else { GetClassLongPtrW(h, GCLP_HICONSM) };
-    if c != 0 {
-        return c as HICON;
+    for class in [GCLP_HICON, GCLP_HICONSM] {
+        let ic = ours(GetClassLongPtrW(h, class));
+        if !ic.is_null() {
+            return ic;
+        }
     }
-    exe_icon_of(h)
+    file_icon(h)
 }
 
-unsafe fn exe_icon_of(h: HWND) -> HICON {
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
-    thread_local! {
-        static EXE_ICONS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+unsafe fn file_icon(h: HWND) -> AppIcon {
+    let exe = exe_of(h);
+    if exe.is_empty() {
+        return AppIcon::default();
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(h, &mut pid);
-    if pid == 0 {
-        return null_mut();
-    }
-    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    if proc.is_null() {
-        return null_mut();
-    }
-    let mut buf = [0u16; 260];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
-    CloseHandle(proc);
-    if ok == 0 || len == 0 {
-        return null_mut();
-    }
-    let key = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-    EXE_ICONS.with_borrow_mut(|cache| {
-        if let Some(&ic) = cache.get(&key) {
-            return ic as HICON;
-        }
-        let mut sfi: SHFILEINFOW = std::mem::zeroed();
-        SHGetFileInfoW(buf.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
-        cache.insert(key, sfi.hIcon as usize);
+    cached_exe_icon(&format!("file:{exe}"), 0, || {
+        let mut sfi: SHFILEINFOW = zeroed();
+        SHGetFileInfoW(wide(&exe).as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
         sfi.hIcon
     })
+    .with_kind(Kind::File)
 }
 
 /// Anchor the attention marker to the icon so it follows hover, press and DPI scaling.
@@ -159,8 +147,9 @@ pub(crate) unsafe fn task_icon(dc: HDC, icon: HICON, x: i32, y: i32, size: i32, 
     if size <= 0 {
         return;
     }
-    if !icon.is_null() {
-        icon_contrast::draw(dc, x, y, icon, size); // faint glyphs get a backing (#533)
+    // faint glyphs get a backing (#533); an icon that cannot be drawn is not left blank (#91)
+    if !icon.is_null() && !icon_contrast::draw(dc, x, y, icon, size) {
+        DrawIconEx(dc, x, y, AppIcon::generic().raw(), size, size, 0, null_mut(), DI_NORMAL);
     }
     let badge = overlay_for(wins);
     if !badge.is_null() {

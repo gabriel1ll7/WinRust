@@ -81,21 +81,29 @@ pub(super) fn clear_cache() {
     ICONS.with_borrow_mut(|c| c.clear());
 }
 
-pub(super) unsafe fn draw(dc: HDC, x: i32, y: i32, icon: HICON, size: i32) {
-    if icon.is_null() || size <= 0 { return; }
+/// Drops the variants of the icon handles `gone`, about to be destroyed.
+pub(super) fn forget(gone: &[usize]) {
+    ICONS.with_borrow_mut(|c| c.retain(|k, _| !gone.contains(&k.0)));
+}
+
+/// False when the icon could not be drawn at all.
+pub(super) unsafe fn draw(dc: HDC, x: i32, y: i32, icon: HICON, size: i32) -> bool {
+    if icon.is_null() || size <= 0 { return false; }
+    let plain = |icon| DrawIconEx(dc, x, y, icon, size, size, 0, null_mut(), DI_NORMAL) != 0;
     if opt(Opt::NoIconContrast) != 0 {
-        if !crate::mac::draw_icon_temp(dc, icon, x as f32, y as f32, size as f32) {
-            DrawIconEx(dc, x, y, icon, size, size, 0, null_mut(), DI_NORMAL);
-        }
-        return;
+        return crate::mac::draw_icon_temp(dc, icon, x as f32, y as f32, size as f32) || plain(icon);
     }
     let p = pal();
+    let key = (icon as usize, size, p.bg, p.text);
     let alt = ICONS.with_borrow_mut(|cache| {
-        let key = (icon as usize, size, p.bg, p.text);
         if cache.len() >= 512 && !cache.contains_key(&key) { cache.clear(); }
         cache.entry(key).or_insert_with(|| variant(icon, size, p.bg, p.text)).0
     });
-    DrawIconEx(dc, x, y, if alt.is_null() { icon } else { alt }, size, size, 0, null_mut(), DI_NORMAL);
+    if !alt.is_null() {
+        if plain(alt) { return true; }
+        ICONS.with_borrow_mut(|c| c.remove(&key)); // made again the next time
+    }
+    plain(icon)
 }
 
 #[cfg(test)]
